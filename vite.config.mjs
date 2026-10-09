@@ -16,10 +16,12 @@ export default defineConfig(({ mode }) => {
         clientFiles: ["./src/main.jsx"],
       },
     },
+    // Loopback only: Tailscale Serve is the sole way in from other devices.
     preview: {
-      host: "0.0.0.0",
+      host: "127.0.0.1",
       port: 4173,
-      allowedHosts: ["localhost"],
+      strictPort: true,
+      allowedHosts: ["localhost", ".ts.net"],
     },
     plugins: [react(), responsiveImageApi(), wardrobeImportApi({ env })],
   };

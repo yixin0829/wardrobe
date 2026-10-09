@@ -79,6 +79,10 @@ If you are setting up Wardrobe for a user, ask how they want to import their clo
 
 If `model-reference-2.png` and `model-reference-3.png` are beside the primary reference, modeled generation uses them for body proportions while the primary reference controls the face.
 
+## Hosting on Tailscale
+
+`npm run serve` builds and serves Wardrobe on `127.0.0.1:4173`. To reach it from your other devices, publish it with Tailscale Serve; see [docs/tailscale.md](docs/tailscale.md).
+
 ## License
 
 [MIT](LICENSE)
