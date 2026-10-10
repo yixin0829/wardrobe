@@ -8,8 +8,9 @@ Each service gets its own **HTTPS port** on the same MagicDNS name, all proxied 
 
 | Service  | Tailnet URL                           | Local upstream          |
 | -------- | ------------------------------------- | ----------------------- |
+| Homelab dashboard (`../homelab`) | `https://<machine>.<tailnet>.ts.net` (443) | `http://127.0.0.1:3000` |
 | Wardrobe | `https://<machine>.<tailnet>.ts.net:8443` | `http://127.0.0.1:4173` |
-| _free_   | `https://<machine>.<tailnet>.ts.net` (443) | reserved for a homepage/dashboard |
+| Home Assistant (Hyper-V VM) | `https://<machine>.<tailnet>.ts.net:8123` | `http://<ha-vm-ip>:8123` |
 
 Port-per-service is used instead of path mounts (`--set-path /wardrobe`) because Wardrobe's assets and `/api` routes assume they live at the site root. A new service only needs an unused loopback port and an unused HTTPS port:
 
