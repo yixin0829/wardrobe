@@ -14,6 +14,14 @@ const error = (message, status = 400) => Object.assign(new Error(message), { sta
 const garmentContext = (garments) => ({ garmentIds: garments.map((piece) => piece.id), garmentModes: garments.map((piece) => ({ garmentId: piece.id, role: piece.role, mode: piece.mode })) });
 const BODY_LIMIT = 16000;
 
+function galleryOutfits(outfits, history) {
+  const ratings = outfitRatings(history);
+  return outfits.filter((outfit) => outfit.image).map((outfit) => ({
+    ...outfit, rating: ratings.get(outfit.id) || null,
+    image: outfit.image.startsWith("outfit-images/") ? `/api/import/outfits/${path.basename(outfit.image)}` : outfit.image,
+  }));
+}
+
 export function createPhotoFeedbackApi({ root, dataDir, env = {}, now = Date.now, buildItemPrompt, editImage }) {
   const store = createPhotoHistoryStore(dataDir, now);
   const setting = (name, fallback = "") => env[name] || process.env[name] || fallback;
@@ -218,12 +226,37 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
     });
   }
   async function listOutfits() {
-    const collection = await readJson("outfits.json", { outfits: [] });
-    const ratings = outfitRatings(await store.read());
-    return (collection.outfits || []).filter((outfit) => outfit.image).map((outfit) => ({
-      ...outfit, rating: ratings.get(outfit.id) || null,
-      image: outfit.image.startsWith("outfit-images/") ? `/api/import/outfits/${path.basename(outfit.image)}` : outfit.image,
-    }));
+    const { outfits = [] } = await readJson("outfits.json", {});
+    return galleryOutfits(outfits, await store.read());
+  }
+  async function archiveDislikedOutfits() {
+    return withWardrobeLock(async () => {
+      const collection = await readJson("outfits.json", { outfits: [] });
+      // Preserve the entire selection in history before changing the gallery once.
+      const archived = new Set();
+      const saved = await store.transaction(async (history) => {
+        if (history.shuffle?.status === "generating") throw error("Wait for Shuffle to finish before archiving.", 409);
+        const ratings = outfitRatings(history);
+        for (const outfit of collection.outfits) {
+          if (ratings.get(outfit.id) !== "down") continue;
+          const entry = store.target(history, "outfit", outfit.id, "default");
+          if (entry.job?.status === "generating") throw error("Wait for the outfit photo to finish regenerating.", 409);
+          const { name, garmentIds, garmentModes, occasion } = outfit;
+          const version = await store.preservePhoto(entry, outfit.image, { name, garmentIds, garmentModes, occasion })
+            .catch(() => { throw error("Could not save the outfit photo in history. The outfit is still in your gallery.", 409); });
+          // A replaced image can resolve to a different version than the last indexed rating.
+          if (version.feedback?.rating !== "down") continue;
+          store.event(entry, "archive", { versionId: version.id, outfit: { ...outfit, image: version.image } });
+          archived.add(outfit.id);
+        }
+        return history;
+      });
+      if (archived.size) {
+        collection.outfits = collection.outfits.filter((look) => !archived.has(look.id));
+        await atomicJson(path.join(dataDir, "outfits.json"), collection);
+      }
+      return galleryOutfits(collection.outfits, saved);
+    });
   }
   async function initialize() {
     await withWardrobeLock(async () => {
@@ -245,7 +278,8 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
     const asset = url.pathname.match(/^\/api\/import\/photo-history\/([a-f0-9]{64}\.png)$/);
     const oldAsset = url.pathname.match(/^\/api\/import\/outfits\/([\w-]+\.png)$/);
     const shuffleRoute = url.pathname === "/api/import/outfits/shuffle";
-    if (!match && !asset && !oldAsset && !shuffleRoute && url.pathname !== "/api/import/outfits") return next();
+    const archiveDisliked = url.pathname === "/api/import/outfits/archive-disliked";
+    if (!match && !asset && !oldAsset && !shuffleRoute && !archiveDisliked && url.pathname !== "/api/import/outfits") return next();
     try {
       if ((asset || oldAsset) && req.method === "GET") {
         const file = asset ? path.join(store.assets, asset[1]) : path.join(dataDir, "outfit-images", oldAsset[1]);
@@ -253,6 +287,11 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
         res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": asset ? "public, max-age=31536000, immutable" : "no-store" }); return res.end(bytes);
       }
       if (url.pathname === "/api/import/outfits" && req.method === "GET") return json(res, 200, await listOutfits());
+      if (archiveDisliked && req.method === "POST") {
+        if (!/^application\/json\b/i.test(req.headers?.["content-type"] || "")) throw error("Archiving requires a JSON request.", 415);
+        await body(req, BODY_LIMIT);
+        return json(res, 200, await archiveDislikedOutfits());
+      }
       if (shuffleRoute && req.method === "GET") return json(res, 200, await shuffle.status());
       if (shuffleRoute && req.method === "POST") {
         if (!/^application\/json\b/i.test(req.headers?.["content-type"])) throw error("Shuffle requires a JSON request.", 415);

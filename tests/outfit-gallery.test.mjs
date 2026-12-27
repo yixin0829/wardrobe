@@ -14,6 +14,7 @@ const generating = { ...idle, status: "generating", id: "batch" };
 const existing = [{ id: "a", name: "Wool", image: "a.png", rating: "up" }, { id: "b", name: "Linen", image: "b.png", rating: null }];
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 const shuffle = (tree) => find(tree, (node) => node.props["aria-describedby"] === "outfit-shuffle-note").props;
+const archiveDisliked = (tree) => find(tree, (node) => node.props.className === "secondary-button outfit-archive").props;
 const shuffleNote = (tree) => find(tree, (node) => node.props.id === "outfit-shuffle-note").props.children.join("");
 const tile = (tree, name) => find(tree, (node) => node.props["aria-label"] === "View outfit " + name);
 const viewer = (tree) => find(tree, (node) => node.type.name === "OutfitViewer");
@@ -131,4 +132,51 @@ test("an empty collection can start Shuffle and gets an actionable setup error",
   const failed = render();
   assert.equal(find(alert(failed), (node) => node.type === "p").props.children, "Add a model reference.");
   assert.equal(shuffle(failed).disabled, false);
+});
+
+test("Archive disliked follows saved votes and submits once without shuffling or removing unrated looks", async (t) => {
+  const pending = Promise.withResolvers();
+  const looks = [...existing, { id: "c", name: "Silk", image: "c.png", rating: null }];
+  const { render, requests } = await gallery(t, [response(idle), response(looks), pending.promise]);
+  assert.equal(archiveDisliked(render()).disabled, true);
+  tile(render(), "Silk").props.onClick({ currentTarget: { focus() {} } });
+  const { onPhotoChange, onClose } = viewer(render()).props;
+  onPhotoChange("c", "c.png", "down");
+  onClose();
+  assert.ok(tile(render(), "Silk, disliked"));
+  const action = archiveDisliked(render());
+  assert.equal(action.disabled, false);
+  assert.match(action.children.join(""), /Archive disliked \(1\)/);
+  const save = action.onClick();
+  await action.onClick();
+  await shuffle(render()).onClick();
+  assert.equal(shuffle(render()).disabled, true);
+  assert.equal(archiveDisliked(render()).disabled, true);
+  pending.resolve(response(existing));
+  await save;
+  assert.deepEqual(requests.slice(2), [[api + "/archive-disliked", "POST", "{}"]]);
+  assert.equal(tile(render(), "Silk, disliked"), null);
+  assert.ok(tile(render(), "Wool, liked"));
+  assert.ok(tile(render(), "Linen"));
+  assert.match(shuffleNote(render()), /Archived 1 disliked outfit\./);
+  assert.equal(archiveDisliked(render()).disabled, true);
+  assert.equal(shuffle(render()).disabled, false);
+});
+
+test("bulk archive is disabled during Shuffle, reports failures and recovers a lost response", async (t) => {
+  const looks = [...existing, { id: "c", name: "Silk", rating: "down" }];
+  const { render, requests, poll } = await gallery(t, [
+    response(generating), response(looks), response({ ...generating, status: "complete" }), response(looks),
+    response({ error: "Archive unavailable" }, 503), response(null), response(existing),
+  ]);
+  assert.equal(archiveDisliked(render()).disabled, true);
+  await poll();
+  await archiveDisliked(render()).onClick();
+  assert.ok(tile(render(), "Silk, disliked"));
+  assert.equal(find(alert(render()), (node) => node.type === "p").props.children, "Archive unavailable");
+  await archiveDisliked(render()).onClick();
+  assert.equal(alert(render()), null);
+  assert.equal(tile(render(), "Silk, disliked"), null);
+  assert.equal(requests.filter(([, method]) => method === "POST").length, 2);
+  assert.deepEqual(requests.at(-1), [api, "GET", undefined]);
 });

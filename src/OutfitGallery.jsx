@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Shuffle, ThumbsUp, X } from "@phosphor-icons/react";
+import { Archive, Shuffle, ThumbsDown, ThumbsUp, X } from "@phosphor-icons/react";
 import { OptimizedImage } from "./OptimizedImage.jsx";
 import { PhotoActions, usePhotoCollection } from "./PhotoActions.jsx";
 
@@ -65,6 +65,7 @@ function OutfitViewer({ outfit, onClose, onPhotoChange, shuffling }) {
 export function OutfitGallery() {
   const [outfits, setOutfits] = useState([]);
   const [shuffle, setShuffle] = useState(null);
+  const [archive, setArchive] = useState(null);
   const [error, setError] = useState("");
   const [selectedId, setSelectedId] = useState(null);
   const actionPending = useRef(false);
@@ -73,7 +74,8 @@ export function OutfitGallery() {
   const selected = outfits.find((outfit) => outfit.id === selectedId);
   const shuffling = shuffle?.status === "starting" || shuffle?.status === "generating";
   const retry = !!error || shuffle?.status === "unknown";
-  const canAct = !!shuffle && !shuffling && !retry && !selected;
+  const disliked = outfits.filter((outfit) => outfit.rating === "down");
+  const canAct = !!shuffle && !shuffling && !archive?.pending && !retry && !selected;
 
   // Read status before the gallery in case a batch finished while away.
   // Schedule the next poll only after the current request has settled.
@@ -107,6 +109,7 @@ export function OutfitGallery() {
   const startShuffle = async () => {
     if (!canAct || actionPending.current) return;
     actionPending.current = true;
+    setArchive(null);
     setShuffle({ status: "starting" });
     try {
       setShuffle(await postOutfits("/shuffle"));
@@ -118,6 +121,30 @@ export function OutfitGallery() {
         if (active.status === "complete" && active.id !== shuffle.id) return setShuffle(null);
       }
       setShuffle({ status: "failed", id: shuffle.id, error: failure.message });
+    } finally {
+      actionPending.current = false;
+    }
+  };
+
+  const archiveDisliked = async () => {
+    if (!canAct || !disliked.length || actionPending.current) return;
+    actionPending.current = true;
+    setArchive({ pending: true });
+    try {
+      const latest = await postOutfits("/archive-disliked");
+      setOutfits(latest);
+      const count = disliked.filter((look) => !latest.some((item) => item.id === look.id)).length;
+      setArchive({ notice: count ? `Archived ${count} disliked ${count === 1 ? "outfit" : "outfits"}.` : "No disliked outfits to archive." });
+    } catch (failure) {
+      // A lost response may follow a successful archive. Never repeat the POST.
+      if (!failure.status || failure.status === 409) {
+        const latest = await requestOutfits("").catch(() => null);
+        if (latest) {
+          setOutfits(latest);
+          if (!latest.some((look) => look.rating === "down")) return setArchive(null);
+        }
+      }
+      setArchive({ error: failure.message });
     } finally {
       actionPending.current = false;
     }
@@ -137,8 +164,10 @@ export function OutfitGallery() {
     }
   }, [selectedId, selected]);
 
-  const message = error || (retry ? "Could not check Shuffle progress." : shuffle?.error);
+  const message = error || (retry ? "Could not check Shuffle progress." : archive?.error || shuffle?.error);
   let note = outfits.length ? "Shuffle keeps liked outfits and replaces the rest with six new looks." : "Create six outfits from your wardrobe.";
+  if (archive?.pending) note = "Archiving disliked outfits…";
+  if (archive?.notice) note = archive.notice;
   if (!shuffle) note = "Loading outfits…";
   if (shuffle?.status === "starting") note = "Starting Shuffle…";
   if (shuffle?.status === "generating") {
@@ -151,10 +180,15 @@ export function OutfitGallery() {
       <div className="outfit-collection-heading">
         <p className="piece-count">{outfits.length} {outfits.length === 1 ? "outfit" : "outfits"}</p>
         <p className="outfit-shuffle-note" id="outfit-shuffle-note" role="status">
-          {shuffle?.justFinished && !error && <span className="photo-actions__announcement">Six new looks are ready. </span>}
+          {shuffle?.justFinished && !error && !archive && <span className="photo-actions__announcement">Six new looks are ready. </span>}
           {note}
         </p>
         <div className="outfit-actions">
+          <button type="button" className="secondary-button outfit-archive" disabled={!canAct || !disliked.length} onClick={archiveDisliked}
+            title="Archive only thumbs-down outfits. Keep liked and unrated outfits without generating new looks.">
+            <Archive size={17} aria-hidden="true" />
+            {archive?.pending ? "Archiving…" : `Archive disliked${disliked.length ? ` (${disliked.length})` : ""}`}
+          </button>
           <button type="button" className="primary-button outfit-shuffle" ref={shuffleButton} aria-describedby="outfit-shuffle-note" disabled={!canAct} onClick={startShuffle}>
             <Shuffle size={18} aria-hidden="true" />{shuffling ? "Shuffling…" : "Shuffle"}
           </button>
@@ -167,11 +201,11 @@ export function OutfitGallery() {
       {!!outfits.length && <section className="outfit-grid" aria-label="Outfits">
         {outfits.map((outfit) => {
           const name = outfit.name || "Styled outfit";
-          const rating = outfit.rating === "up" ? "liked" : "";
+          const rating = outfit.rating === "up" ? "liked" : outfit.rating === "down" ? "disliked" : "";
           const label = [`View outfit ${name}`, rating].filter(Boolean).join(", ");
-          return <button className="outfit-tile" key={outfit.id} type="button" aria-label={label} onClick={(event) => { openedFrom.current = event.currentTarget; setSelectedId(outfit.id); }}>
+          return <button className="outfit-tile" key={outfit.id} type="button" disabled={!!archive?.pending} aria-label={label} onClick={(event) => { openedFrom.current = event.currentTarget; setArchive(null); setSelectedId(outfit.id); }}>
             <OptimizedImage src={outfit.image} alt="" sizes="(max-width: 520px) calc(50vw - 24px), (max-width: 860px) 30vw, 300px" breakpoints={[180, 240, 320, 480, 640]} />
-            <span>{name}{outfit.rating === "up" && <ThumbsUp size={14} weight="fill" aria-hidden="true" />}</span>
+            <span>{name}{outfit.rating === "up" && <ThumbsUp size={14} weight="fill" aria-hidden="true" />}{outfit.rating === "down" && <ThumbsDown size={14} weight="fill" aria-hidden="true" />}</span>
           </button>;
         })}
       </section>}

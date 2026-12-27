@@ -56,6 +56,10 @@ In **Outfits**, save a thumbs-up on each look you want to keep. Choose **Shuffle
 
 Shuffle sends wardrobe metadata, recent outfit ratings and comments, and past combinations to the configured OpenAI planner. It checks each selection against saved wardrobe pieces and previous combinations before requesting photos with your model reference and the selected garment cutouts. Each successful shuffle uses six image requests. A failed attempt can still incur charges. If there are fewer than six unseen combinations or generation fails, the previous gallery stays in place.
 
+### Archive disliked outfits
+
+Choose **Archive disliked** next to **Shuffle** to archive every outfit whose current photo has a thumbs-down. Liked and unrated outfits stay in the gallery. Wardrobe keeps archived photos and feedback for future shuffles. This action generates no new outfits.
+
 ### For agents
 
 If you are setting up Wardrobe for a user, ask how they want to import their clothes:

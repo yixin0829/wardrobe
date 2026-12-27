@@ -27,6 +27,12 @@ export function resolvePhotoFile(dataDir, image) {
   throw new Error("Unsupported local photo path");
 }
 
+async function readSource(dataDir, image) {
+  const bytes = await readFile(resolvePhotoFile(dataDir, image));
+  const sha256 = imageDigest(bytes);
+  return { image, bytes, sha256, signature: `${image}:${sha256}` };
+}
+
 export function createPhotoHistoryStore(dataDir, now = Date.now) {
   const directory = path.join(dataDir, "photo-history");
   const file = path.join(directory, "index.json");
@@ -49,13 +55,23 @@ export function createPhotoHistoryStore(dataDir, now = Date.now) {
     }
     return entry;
   }
-  async function archive(entry, bytes, metadata = {}) {
-    await mkdir(assets, { recursive: true });
+  async function saveAsset(bytes) {
     const sha256 = imageDigest(bytes);
-    await writeFile(path.join(assets, `${sha256}.png`), bytes, { flag: "wx" }).catch((error) => { if (error.code !== "EEXIST") throw error; });
+    await mkdir(assets, { recursive: true });
+    const destination = path.join(assets, `${sha256}.png`);
+    try { await writeFile(destination, bytes, { flag: "wx" }); }
+    catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      // An interrupted write must never be mistaken for a safe backup.
+      if (!(await readFile(destination)).equals(bytes)) throw new Error("The archived image is incomplete.");
+    }
+    return { image: `${PHOTO_ASSET_ROOT}/${sha256}.png`, sha256 };
+  }
+  async function archive(entry, bytes, metadata = {}) {
+    const asset = await saveAsset(bytes);
     const fields = Object.fromEntries(["status", "source", "prompt", "context"].filter((key) => Object.hasOwn(metadata, key)).map((key) => [key, metadata[key]]));
     const version = {
-      id: randomUUID(), image: `${PHOTO_ASSET_ROOT}/${sha256}.png`, sha256,
+      id: randomUUID(), ...asset,
       createdAt: time(), status: "accepted", source: "legacy", prompt: null,
       context: {}, feedback: null, ...fields,
     };
@@ -66,6 +82,29 @@ export function createPhotoHistoryStore(dataDir, now = Date.now) {
     const value = { id: randomUUID(), type, at: time(), ...fields };
     entry.events.push(value);
     return value;
+  }
+  // Called inside a history transaction. Before dropping a catalog source,
+  // verify its bytes even if the version was indexed on an earlier visit.
+  async function capture(entry, source, context, preserve = false) {
+    const { image, bytes, sha256, signature } = source;
+    const known = entry.sourceSignature === signature
+      ? entry.versions.find((version) => version.id === entry.activeVersionId)
+      : entry.versions.find((version) => version.image === image && version.status === "accepted")
+        || entry.versions.findLast((version) => version.sha256 === sha256 && version.status === "accepted");
+    if (preserve && known) {
+      if (known.sha256 !== sha256) throw new Error("The image differs from its archived version.");
+      await saveAsset(bytes);
+    }
+    const version = known || await archive(entry, bytes, { context });
+    if (entry.sourceSignature !== signature || entry.activeVersionId !== version.id) {
+      entry.activeVersionId = version.id;
+      entry.sourceSignature = signature;
+      entry.undo = null;
+    }
+    return version;
+  }
+  async function preservePhoto(entry, image, context) {
+    return capture(entry, await readSource(dataDir, image), context, true);
   }
   function publicPhoto(entry) {
     const active = entry.versions.find((version) => version.id === entry.activeVersionId);
@@ -79,27 +118,18 @@ export function createPhotoHistoryStore(dataDir, now = Date.now) {
       versions: entry.versions.map((version) => ({ ...version })),
     };
   }
-  return { directory, file, assets, now, time, read, transaction, target, archive, event, publicPhoto };
+  return { directory, file, assets, now, time, read, transaction, target, archive, capture, preservePhoto, event, publicPhoto };
 }
 
 export async function captureCurrentPhoto({ dataDir, kind, targetId, mode = "default", image, context = {}, now = Date.now }) {
-  const bytes = await readFile(resolvePhotoFile(dataDir, image));
-  const sha256 = imageDigest(bytes);
-  const signature = `${image}:${sha256}`;
+  const source = await readSource(dataDir, image);
   const store = createPhotoHistoryStore(dataDir, now);
   // Most reads find the photo already captured; skip the locked index rewrite.
   const captured = store.target(await store.read(), kind, targetId, mode, false);
-  if (captured?.sourceSignature === signature) return store.publicPhoto(captured);
+  if (captured?.sourceSignature === source.signature) return store.publicPhoto(captured);
   return store.transaction(async (history) => {
     const entry = store.target(history, kind, targetId, mode);
-    if (entry.sourceSignature !== signature) {
-      const known = entry.versions.find((version) => version.image === image && version.status === "accepted")
-        || [...entry.versions].reverse().find((version) => version.sha256 === sha256 && version.status === "accepted");
-      const version = known || await store.archive(entry, bytes, { context });
-      entry.activeVersionId = version.id;
-      entry.sourceSignature = signature;
-      entry.undo = null;
-    }
+    await store.capture(entry, source, context);
     return store.publicPhoto(entry);
   });
 }
