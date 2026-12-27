@@ -50,6 +50,12 @@ Complete outfits use thoughtful menswear styling: fit, proportion, color, textur
 
 Modeled clothing previews and complete outfits support **Regenerate** and image-specific thumbs up/down with a comment. After a successful regeneration, **Undo** remains available for one minute, including after a page reload. Reverting restores the previous image without deleting the new version. Every generated version and its available prompt/context stay in `data/photo-history/`, alongside ratings, comments, regeneration and undo events.
 
+### Shuffle outfits
+
+In **Outfits**, save a thumbs-up on each look you want to keep. Choose **Shuffle** to add six new looks at the front of the gallery. The other looks leave the gallery only after all six photos are ready. Their photos and feedback stay in history. Once Shuffle starts, you can safely close the tab and come back to check progress.
+
+Shuffle sends wardrobe metadata, recent outfit ratings and comments, and past combinations to the configured OpenAI planner. It checks each selection against saved wardrobe pieces and previous combinations before requesting photos with your model reference and the selected garment cutouts. Each successful shuffle uses six image requests. A failed attempt can still incur charges. If there are fewer than six unseen combinations or generation fails, the previous gallery stays in place.
+
 ### For agents
 
 If you are setting up Wardrobe for a user, ask how they want to import their clothes:

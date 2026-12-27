@@ -107,14 +107,18 @@ export async function captureCurrentPhoto({ dataDir, kind, targetId, mode = "def
 // Call before replacing an agent-generated collection or deleting source assets.
 export async function archiveExistingPhotos({ dataDir, now = Date.now }) {
   const items = await readJson(path.join(dataDir, "library.json"), []);
-  const collection = await readJson(path.join(dataDir, "outfits.json"), { outfits: [] });
   for (const item of items) {
     for (const photo of getModeledImages(item)) {
       try { await captureCurrentPhoto({ dataDir, now, kind: "item", targetId: item.id, mode: photo.mode, image: photo.image, context: { name: item.name, part: item.part, canLayer: item.canLayer } }); }
       catch (error) { if (error.code !== "ENOENT") throw error; }
     }
   }
-  for (const outfit of collection.outfits || []) {
+  const collection = await readJson(path.join(dataDir, "outfits.json"), { outfits: [] });
+  await archiveExistingOutfits({ dataDir, now, outfits: collection.outfits || [] });
+}
+
+export async function archiveExistingOutfits({ dataDir, now = Date.now, outfits }) {
+  for (const outfit of outfits) {
     if (!outfit.image) continue;
     try { await captureCurrentPhoto({ dataDir, now, kind: "outfit", targetId: outfit.id, image: outfit.image, context: { name: outfit.name, garmentIds: outfit.garmentIds, garmentModes: outfit.garmentModes, occasion: outfit.occasion } }); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
