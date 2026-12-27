@@ -66,6 +66,12 @@ Shuffle sends wardrobe metadata, recent outfit ratings and comments, and past co
 
 Choose **Archive disliked** next to **Shuffle** to archive every outfit whose current photo has a thumbs-down. Liked and unrated outfits stay in the gallery. Wardrobe keeps archived photos and feedback for future shuffles. This action generates no new outfits.
 
+### Review and restart behavior
+
+Approving the cutout saves the garment. Rejecting its modeled photos leaves the garment in the wardrobe. If another device changes a review, Wardrobe refreshes it and asks you to review the new version before approving.
+
+After a server restart, queued imports resume. An interrupted image request may already have been billed, so use **Retry** to start a new attempt. See [Wardrobe state machines](docs/state-machines.md) for the transition rules and recovery details.
+
 ### For agents
 
 If you are setting up Wardrobe for a user, ask how they want to import their clothes:
@@ -75,10 +81,11 @@ If you are setting up Wardrobe for a user, ask how they want to import their clo
 
 ## What it does
 
-- Detects every garment in a photo with the OpenAI Responses API
+- Analyzes up to 12 photos together with the OpenAI Responses API, grouping repeated views of the same item or matching shoe pair into one review
+- Lets you inspect every source crop and use **Review this upload again** while every item in that upload is still untouched; replaced reviews are preserved under `data/import-review-archive/`. Older reviews without batch records require a new upload.
 - Extracts clean product cutouts with the OpenAI Images API
 - Generates optional modeled editorial previews: two for a layerable piece, one for other pieces
-- Keeps originals, jobs, generated images, and the JSON database local in `data/`
+- Keeps processed source PNGs in each import job, generated images, feedback, and the JSON database local in `data/`; uploads do not create a permanent raw-photo archive
 - Supports drag, drop, paste, editing, review, regeneration, and approval
 
 ## Configuration

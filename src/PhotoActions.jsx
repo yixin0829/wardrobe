@@ -23,8 +23,7 @@ export function usePhotoCollection(kind, targetId) {
   const base = `${PHOTO_API}/${kind}/${encodeURIComponent(targetId)}`;
 
   const refresh = useCallback(async () => {
-    if (mutationPending.current) return;
-    loadController.current?.abort();
+    if (mutationPending.current || loadController.current) return;
     const controller = new AbortController();
     loadController.current = controller;
     const number = ++requestNumber.current;
@@ -37,6 +36,7 @@ export function usePhotoCollection(kind, targetId) {
     } catch (requestError) {
       if (requestError.name !== "AbortError" && number === requestNumber.current) setError(requestError.message);
     } finally {
+      if (loadController.current === controller) loadController.current = null;
       if (number === requestNumber.current) setLoading(false);
     }
   }, [base]);
@@ -52,19 +52,26 @@ export function usePhotoCollection(kind, targetId) {
       ++requestNumber.current;
       mutationPending.current = null;
       loadController.current?.abort();
+      loadController.current = null;
     };
   }, [refresh]);
 
   const generating = photos.some((photo) => photo.generating);
   useEffect(() => {
-    if (!generating) return;
-    const timer = setInterval(refresh, 2000);
-    return () => clearInterval(timer);
-  }, [generating, refresh]);
+    if (!generating || pending) return;
+    let stopped = false;
+    const poll = async () => {
+      await refresh();
+      if (!stopped) timer = setTimeout(poll, 2000);
+    };
+    let timer = setTimeout(poll, 2000);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [generating, pending, refresh]);
 
   const act = useCallback(async (action, body) => {
     if (mutationPending.current) return false;
     loadController.current?.abort();
+    loadController.current = null;
     const number = ++requestNumber.current;
     mutationPending.current = number;
     setPending(true);
@@ -143,9 +150,14 @@ export function PhotoActions({ title, collection, photo, disabled = false, disab
   }, [versionId, mode]);
   useEffect(() => {
     if (!expiresAt) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 500);
-    return () => clearInterval(timer);
+    let timer;
+    const tick = () => {
+      const current = Date.now();
+      setNow(current);
+      if (current < expiresAt) timer = setTimeout(tick, Math.min(500, expiresAt - current));
+    };
+    tick();
+    return () => clearTimeout(timer);
   }, [expiresAt]);
 
   // The dialog closes whenever the photo version changes, so it always acts on the current one.

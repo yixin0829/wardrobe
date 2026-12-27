@@ -196,6 +196,12 @@
 .import-status.is-error { color: #8a3f35; }
 
 .import-card-list { display: grid; gap: 10px; }
+.import-upload-list { display: grid; gap: 10px; margin-bottom: 20px; }
+.import-upload { display: flex; align-items: center; gap: 12px; padding: 16px; border: 1px solid var(--import-line); border-radius: 16px; }
+.import-upload > svg { flex-shrink: 0; }
+.import-upload .import-card__body { flex: 1; }
+.import-upload .import-card__detail { overflow-wrap: anywhere; line-height: 1.5; }
+.import-upload [role="alert"] { color: #8a3f35; }
 .import-editor__stage {
   grid-column: 1 / -1;
   margin: 0;
@@ -237,6 +243,12 @@
 
 .import-editor { display: grid; grid-template-columns: minmax(140px, 0.8fr) minmax(0, 1.2fr); gap: 20px; }
 .import-editor__preview { width: 100%; max-height: 360px; object-fit: contain; background: var(--import-ivory); border-radius: 16px; }
+.import-source-review { min-width: 0; display: grid; gap: 10px; align-content: start; }
+.import-source-photos { display: flex; flex-wrap: wrap; gap: 8px; }
+.import-source-photos button { position: relative; width: 64px; height: 64px; padding: 3px; background: var(--import-ivory); border: 1px solid var(--import-line); border-radius: 10px; cursor: pointer; }
+.import-source-photos button[aria-pressed="true"] { border-color: var(--import-ink); outline: 1px solid var(--import-ink); }
+.import-source-photos img { width: 100%; height: 100%; object-fit: contain; border-radius: 6px; }
+.import-source-photos span { position: absolute; right: 4px; bottom: 4px; padding: 2px 4px; border-radius: 4px; color: var(--import-paper); background: var(--import-ink); font-size: 10px; }
 .modeled-carousel--review { align-self: start; }
 .modeled-carousel--review .modeled-carousel__caption { left: 8px; right: 8px; bottom: 8px; justify-content: space-between; gap: 5px; padding: 7px 8px; font-size: 10px; }
 .modeled-carousel--review .modeled-carousel__arrow--previous { left: 7px; }
@@ -275,7 +287,7 @@
 .import-spinner { animation: import-spin 900ms linear infinite; }
 
 @media (max-width: 640px) {
-  .app-shell.has-selection .import-tray { display: none; }
+  .app-shell.has-selection .import-tray:not(.is-expanded) { display: none; }
   .import-tray { left: 12px; bottom: max(12px, env(safe-area-inset-bottom)); max-width: calc(100vw - 24px); }
   .import-tray__actions { max-width: 0; }
   .import-tray:focus-within .import-tray__actions,
@@ -285,6 +297,8 @@
   .import-drop-overlay { padding: 12px; }
   .import-drop-target { min-height: 50vh; padding: 28px 20px; border-radius: 20px; }
   .import-card { grid-template-columns: 68px minmax(0, 1fr); }
+  .import-upload { flex-wrap: wrap; }
+  .import-upload .import-card__actions { width: 100%; padding-left: 34px; }
   .import-card__image { width: 68px; }
   .import-card__actions { grid-column: 2; }
   .import-editor + .import-card-list,
@@ -320,6 +334,7 @@
   .import-tray__button,
   .import-icon-button { transition-duration: 0.01ms !important; }
   .import-progress.is-indeterminate .import-progress__bar,
-  .import-status.is-processing::before,
-  .import-spinner { animation: none !important; }
+  .import-status.is-processing::before { animation: none !important; }
+  /* Keep loading legible with a gentler rotation instead of a frozen icon. */
+  .import-spinner { animation-duration: 1800ms; }
 }

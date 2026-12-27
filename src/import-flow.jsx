@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowCounterClockwise, Check, Plus, SpinnerGap, Trash, UploadSimple, WarningCircle, X } from "@phosphor-icons/react";
 import { ModeledCarousel } from "./ModeledCarousel.jsx";
 import { LayeringControls } from "./LayeringControls.jsx";
 import { getModeledImages, normalizeLayering } from "./wardrobe-model.js";
+import { describeJob, getUntouchedReviewBatch } from "./import-review.js";
 import "./import-flow.css";
 
 const API = "/api/import/jobs";
@@ -15,6 +16,13 @@ const PARTS = [
   ["shoes", "Shoes"],
 ];
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+
+function describeUpload(upload) {
+  if (upload.status === "failed") return { label: "Upload needs attention", detail: upload.error };
+  if (upload.status === "queued") return { label: "Waiting to upload", detail: "Waiting to upload" };
+  if (upload.status === "reading") return { label: "Reading image", detail: "Reading image…" };
+  return { label: "Finding clothing", detail: "Finding clothing and matching views… This can take a little while." };
+}
 
 const fileToDataUrl = (file) => new Promise((resolve, reject) => {
   const reader = new FileReader();
@@ -29,34 +37,23 @@ async function api(path, options) {
     headers: { "Content-Type": "application/json", ...(options?.headers || {}) },
   });
   const value = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(value.error || "The import job could not be updated.");
+  if (!response.ok) throw Object.assign(new Error(value.error || "The import job could not be updated."), { status: response.status });
   return value;
 }
 
-function deriveStatus(job) {
-  const crop = job.stages?.crop;
-  const garment = job.stages?.garment;
-  const modeled = job.stages?.modeled;
-  if (job.error || crop?.status === "failed" || garment?.status === "failed" || modeled?.status === "failed") return { tone: "error", text: "Import needs attention", detail: crop?.error || garment?.error || modeled?.error || job.error };
-  if (modeled?.status === "review") return { tone: "ready", text: "Modeled photos ready for review" };
-  if (modeled?.status === "processing") return { tone: "processing", text: "Styling modeled photos" };
-  if (garment?.status === "review") return { tone: "ready", text: "Ready for review" };
-  if (garment?.status === "approved") return { tone: "processing", text: "Creating modeled photos" };
-  if (crop?.status === "review") return { tone: "ready", text: "Crop ready for review" };
-  if (crop?.status === "approved") return { tone: "processing", text: "Creating garment image" };
-  if (crop?.status === "rejected" || garment?.status === "rejected" || modeled?.status === "rejected") return { tone: "complete", text: "Import declined" };
-  return { tone: "processing", text: "Extracting clothing from image" };
-}
-
-function reviewStageFor(job) {
-  if (job.stages?.modeled?.status === "review") return "modeled";
-  if (job.stages?.garment?.status === "review") return "garment";
-  if (job.stages?.crop?.status === "review") return "crop";
-  return null;
-}
-
-function hasCleanupFailure(job) {
-  return job.stages?.garment?.status === "failed" && Boolean(job.stages?.garment?.failedAssetUrl);
+function describeEntry(entry) {
+  const { job, pollError } = entry;
+  const state = describeJob(job);
+  const failure = pollError || job.error || job.stages?.[state.failedStage]?.error;
+  if (failure || state.failedStage) return { ...state, tone: "error", text: "Import needs attention", detail: failure };
+  switch (state.phase) {
+    case "crop-review": return { ...state, tone: "ready", text: "Crop ready for review" };
+    case "garment-review": return { ...state, tone: "ready", text: "Ready for review" };
+    case "modeled-review": return { ...state, tone: "ready", text: "Modeled photos ready for review" };
+    case "garment-working": return { ...state, tone: "processing", text: "Creating garment image" };
+    case "modeled-working": return { ...state, tone: "processing", text: job.stages.modeled?.status === "processing" ? "Styling modeled photos" : "Creating modeled photos" };
+    default: return { ...state, tone: "processing", text: "Extracting clothing from image" };
+  }
 }
 
 function defaultDraft(job) {
@@ -71,16 +68,31 @@ function defaultDraft(job) {
   };
 }
 
+function SourcePhotoReview({ sources, selectedId, onSelect, isPair }) {
+  const selected = sources.find((source) => source.id === selectedId) || sources[0];
+  return <div className="import-source-review">
+    <img className="import-editor__preview" src={selected.assetUrl} alt={`Detected item in ${selected.name}`} />
+    <div className="import-source-photos" aria-label="Source photos">
+      {sources.map((source, index) => <button key={source.id} type="button" aria-label={`View source photo ${index + 1}: ${source.name}`} aria-pressed={source.id === selected.id} onClick={() => onSelect(source.id)}>
+        <img src={source.assetUrl} alt="" /><span>{index + 1}</span>
+      </button>)}
+    </div>
+    <p className="import-card__detail">{sources.length} photos of the same {isPair ? "pair" : "item"}</p>
+  </div>;
+}
+
 function ReviewEditor({ job, stage, draft, setDraft, regenPrompt, setRegenPrompt, busy, onAction }) {
   const [viewedBatches, setViewedBatches] = useState({});
+  const [sourceSelection, setSourceSelection] = useState(null);
   const asset = job.stages[stage]?.assetUrl;
   const isCrop = stage === "crop";
   const isGarment = stage === "garment";
+  const sources = job.sourceImages || [];
   const modeledImages = getModeledImages({
     modeledImages: job.stages.modeled?.images,
     modeledImage: job.stages.modeled?.assetUrl,
   });
-  const reviewBatch = `${job.id}:${modeledImages.map((entry) => `${entry.id}:${entry.image}`).join("|")}`;
+  const reviewBatch = `${job.id}:${job.revision}:${modeledImages.map((entry) => `${entry.id}:${entry.image}`).join("|")}`;
   const reviewedImageIds = viewedBatches[reviewBatch] || [];
   const needsMoreReview = stage === "modeled" && modeledImages.length > 1 && modeledImages.some((entry) => !reviewedImageIds.includes(entry.id));
   const markImageViewed = (id) => setViewedBatches((current) => {
@@ -93,10 +105,12 @@ function ReviewEditor({ job, stage, draft, setDraft, regenPrompt, setRegenPrompt
     <div className="import-editor">
       {stage === "modeled"
         ? <ModeledCarousel key={reviewBatch} images={modeledImages} label={draft.name} className="modeled-carousel--review" imageClassName="import-editor__preview" imageProps={{ sizes: "(max-width: 640px) 100vw, 230px", breakpoints: [240, 480, 640] }} onImageViewed={markImageViewed} />
-        : <img className="import-editor__preview" src={asset} alt={isCrop ? "Detected item crop" : "Extracted garment"} />}
+        : isCrop && sources.length > 1
+          ? <SourcePhotoReview sources={sources} selectedId={sourceSelection} onSelect={setSourceSelection} isPair={job.metadata?.part === "shoes"} />
+          : <img className="import-editor__preview" src={asset} alt={isCrop ? "Detected item crop" : "Extracted garment"} />}
       <fieldset className="import-fields item-edit-fields" disabled={busy}>
         <p className="import-editor__stage">{isCrop ? "Detected item" : isGarment ? "Garment image" : "Modeled image"}</p>
-        {isCrop ? <p className="import-card__detail">Check that this crop contains the complete intended item. Approving it starts the clean garment-image generation.</p> : isGarment ? (
+        {isCrop ? <p className="import-card__detail">{sources.length > 1 ? "Check every photo shows this item or matching pair. We’ll use all views to create its garment image." : "Check that this crop contains the complete intended item. Approving it starts the clean garment-image generation."}</p> : isGarment ? (
           <>
             <div className="import-field"><label htmlFor={`name-${job.id}`}>Name</label><input id={`name-${job.id}`} value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} /></div>
             <div className="import-field"><label htmlFor={`part-${job.id}`}>Category</label><select id={`part-${job.id}`} value={draft.part} disabled={busy} onChange={(event) => setDraft({ ...draft, part: event.target.value })}>{PARTS.map(([id, label]) => <option value={id} key={id}>{label}</option>)}</select></div>
@@ -114,7 +128,7 @@ function ReviewEditor({ job, stage, draft, setDraft, regenPrompt, setRegenPrompt
         <div className="import-actions">
           <button className="import-button" disabled={busy} onClick={() => onAction("reject")}><Trash size={14} /> Reject</button>
           {!isCrop && <button className="import-button" disabled={busy} onClick={() => onAction("regenerate", regenPrompt)}><ArrowCounterClockwise size={14} /> Regenerate</button>}
-          <button className="import-button import-button--primary" disabled={busy || needsMoreReview || (isGarment && (!draft.name.trim() || !primaryValid || !secondaryValid))} onClick={() => onAction("approve", "", reviewedImageIds)}><Check size={14} weight="bold" /> {isCrop ? "Use crop" : "Approve"}</button>
+          <button className="import-button import-button--primary" disabled={busy || needsMoreReview || (isGarment && (!draft.name.trim() || !primaryValid || !secondaryValid))} onClick={() => onAction("approve", "", reviewedImageIds)}><Check size={14} weight="bold" /> {isCrop ? sources.length > 1 ? "Use these photos" : "Use crop" : "Approve"}</button>
         </div>
       </fieldset>
     </div>
@@ -125,7 +139,11 @@ function CleanupEditor({ job, tolerance, setTolerance, busy, onPreview, onAccept
   const stage = job.stages.garment;
   const contaminated = stage.cleanupDiagnostics?.contaminatedPixels;
   const previewTimer = useRef(null);
-  useEffect(() => () => clearTimeout(previewTimer.current), []);
+  useEffect(() => () => clearTimeout(previewTimer.current), [job.id, job.revision, busy]);
+  const runNow = (action) => {
+    clearTimeout(previewTimer.current);
+    return action(tolerance);
+  };
   const updateTolerance = (next) => {
     setTolerance(next);
     clearTimeout(previewTimer.current);
@@ -141,88 +159,200 @@ function CleanupEditor({ job, tolerance, setTolerance, busy, onPreview, onAccept
       </div>
       <div className="import-field import-cleanup-strength">
         <label htmlFor={`cleanup-${job.id}`}>Cleanup strength <strong>{tolerance}</strong></label>
-        <input id={`cleanup-${job.id}`} type="range" min="18" max="110" step="2" value={tolerance} onChange={(event) => updateTolerance(Number(event.target.value))} />
+        <input id={`cleanup-${job.id}`} type="range" disabled={busy} min="18" max="110" step="2" value={tolerance} onChange={(event) => updateTolerance(Number(event.target.value))} />
         <div className="import-cleanup-scale"><span>Preserve more edge detail</span><span>Remove more background</span></div>
       </div>
       {Number.isFinite(contaminated) && <p className="import-card__detail">The automated check sees {contaminated.toLocaleString()} tinted edge {contaminated === 1 ? "pixel" : "pixels"}. If the preview looks clean, you can still use it.</p>}
       <div className="import-actions">
-        <button className="import-button" disabled={busy} onClick={() => onPreview(tolerance)}><ArrowCounterClockwise size={14} /> Preview cleanup</button>
-        <button className="import-button import-button--primary" disabled={busy} onClick={onAccept}><Check size={14} weight="bold" /> Use this cleanup</button>
+        <button className="import-button" disabled={busy} onClick={() => runNow(onPreview)}><ArrowCounterClockwise size={14} /> Preview cleanup</button>
+        <button className="import-button import-button--primary" disabled={busy} onClick={() => runNow(onAccept)}><Check size={14} weight="bold" /> Use this cleanup</button>
       </div>
     </div>
   );
 }
 
-export function WardrobeImportFlow({ onGarmentApproved, onModeledApproved, requestedJob, onRequestedJobConsumed }) {
+// Each job has at most one outstanding read. Slow responses can finish before
+// the next timer starts. A mutation or removal disposes the timer and the read.
+function watchJob(id, readJob, patchEntry) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let delay = 900;
+  let timer;
+  async function poll() {
+    if (signal.aborted) return;
+    try {
+      if (!await readJob(id, signal)) return;
+      delay = 900;
+    } catch (error) {
+      if (signal.aborted) return;
+      patchEntry(id, { pollError: error.message });
+      delay = Math.min(15000, delay * 2);
+    }
+    if (!signal.aborted) timer = setTimeout(poll, delay);
+  }
+  timer = setTimeout(poll, delay);
+  return () => { controller.abort(); clearTimeout(timer); };
+}
+
+function entryDraft({ job, edits }) {
+  return { ...defaultDraft(job), ...edits };
+}
+
+// Store only fields the user changed, so a refreshed review can supply the rest.
+function draftEdits(job, draft) {
+  const saved = defaultDraft(job);
+  return Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== saved[key]));
+}
+
+export function WardrobeImportFlow({ onGarmentApproved, onModeledApproved, requestedJob, onRequestedJobConsumed, removedJobId }) {
   const inputRef = useRef(null);
-  const [jobs, setJobs] = useState([]);
-  const [drafts, setDrafts] = useState({});
-  const [regenerationPrompts, setRegenerationPrompts] = useState({});
-  const [cleanupTolerances, setCleanupTolerances] = useState({});
+  const [entries, setEntries] = useState([]);
   const [dragging, setDragging] = useState(false);
   const [open, setOpen] = useState(false);
   const [selectedReviewId, setSelectedReviewId] = useState(null);
-  const [busyId, setBusyId] = useState(null);
+  const [regrouping, setRegrouping] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState(null);
   const [setup, setSetup] = useState(null);
+  const [uploads, setUploads] = useState([]);
+  const uploadSequence = useRef(0);
+  const retryingUploads = useRef(new Set());
+  const pending = useRef(new Map());
+  const polls = useRef(new Map());
+  const initialChanges = useRef(null);
+  const previousCount = useRef(0);
+
+  const stopPoll = useCallback((id) => {
+    polls.current.get(id)?.();
+    polls.current.delete(id);
+  }, []);
+
+  const patchEntry = useCallback((id, changes) => {
+    setEntries((current) => current.map((entry) => entry.job.id === id ? { ...entry, ...changes } : entry));
+  }, []);
+
+  // Removing an entry also discards its draft, prompt, tolerance and pending work.
+  const replaceJobs = useCallback((removed, additions = []) => {
+    const affected = new Set([...removed, ...additions.map((job) => job.id)]);
+    for (const id of affected) {
+      initialChanges.current?.add(id);
+      stopPoll(id);
+      pending.current.get(id)?.abort();
+      pending.current.delete(id);
+    }
+    setEntries((current) => [
+      ...current.filter(({ job }) => !affected.has(job.id)),
+      ...additions.map((job) => ({ job })),
+    ]);
+    setSelectedReviewId((id) => affected.has(id) ? null : id);
+  }, [stopPoll]);
 
   useEffect(() => {
-    api(CONFIG_API).then(setSetup).catch((requestError) => setSetup({ ready: false, error: requestError.message }));
-    api(API)
-      .then((storedJobs) => {
-        const visibleJobs = storedJobs.filter((job) => job.status !== "complete" && job.stages?.crop?.status !== "rejected" && job.stages?.garment?.status !== "rejected" && job.stages?.modeled?.status !== "rejected");
-        setJobs((current) => [...visibleJobs.filter((job) => !current.some((existing) => existing.id === job.id)), ...current]);
-        setDrafts((current) => ({ ...Object.fromEntries(visibleJobs.map((job) => [job.id, defaultDraft(job)])), ...current }));
-      })
-      .catch(() => {});
+    const controller = new AbortController();
+    const { signal } = controller;
+    const changed = new Set();
+    initialChanges.current = changed;
+    api(CONFIG_API, { signal })
+      .then((config) => { if (!signal.aborted) setSetup(config); })
+      .catch((failure) => { if (!signal.aborted) setSetup({ ready: false, error: failure.message }); });
+    api(API, { signal }).then((storedJobs) => {
+      if (signal.aborted) return;
+      const initial = storedJobs.filter((job) => !changed.has(job.id) && !describeJob(job).terminal);
+      setEntries((current) => [...initial.map((job) => ({ job })), ...current]);
+    }).catch((failure) => { if (!signal.aborted) setError(failure.message); })
+      .finally(() => { if (!signal.aborted) initialChanges.current = null; });
+    return () => {
+      controller.abort();
+      for (const stop of polls.current.values()) stop();
+      polls.current.clear();
+      for (const request of pending.current.values()) request.abort();
+      pending.current.clear();
+    };
   }, []);
 
   useEffect(() => {
+    if (removedJobId) replaceJobs([removedJobId]);
+  }, [removedJobId, replaceJobs]);
+
+  useEffect(() => {
     if (!requestedJob?.id) return;
-    setJobs((current) => [...current.filter((job) => job.id !== requestedJob.id), requestedJob]);
-    setDrafts((current) => ({ ...current, [requestedJob.id]: defaultDraft(requestedJob) }));
+    replaceJobs([], [requestedJob]);
     setSelectedReviewId(requestedJob.id);
     setError("");
     setNotice(null);
     setOpen(true);
     onRequestedJobConsumed?.();
-  }, [requestedJob, onRequestedJobConsumed]);
-
-  const refresh = useCallback(async (id) => {
-    try {
-      const next = await api(`${API}/${id}`);
-      setJobs((current) => current.map((job) => job.id === id ? next : job));
-      setDrafts((current) => current[id] ? current : { ...current, [id]: defaultDraft(next) });
-    } catch (requestError) { setError(requestError.message); }
-  }, []);
+  }, [requestedJob, onRequestedJobConsumed, replaceJobs]);
 
   useEffect(() => {
-    if (!jobs.some((job) => (job.stages?.crop?.status === "approved" && ["processing", "pending", "queued"].includes(job.stages?.garment?.status)) || ["processing", "queued"].includes(job.stages?.modeled?.status) || (job.stages?.garment?.status === "approved" && job.stages?.modeled?.status === "pending"))) return undefined;
-    const timer = setInterval(() => jobs.forEach((job) => refresh(job.id)), 900);
-    return () => clearInterval(timer);
-  }, [jobs, refresh]);
+    if (previousCount.current && !entries.length && !uploads.length && !notice && !error) setOpen(false);
+    previousCount.current = entries.length;
+  }, [entries.length, uploads.length, notice, error]);
+
+  const readJob = useCallback(async (id, signal) => {
+    let job;
+    try { job = await api(`${API}/${id}`, { signal }); }
+    catch (failure) {
+      if (signal.aborted) return false;
+      if (failure.status !== 404) throw failure;
+    }
+    if (signal.aborted) return false;
+    if (!job || describeJob(job).terminal) {
+      replaceJobs([id]);
+      return false;
+    }
+    patchEntry(id, { job, pollError: "" });
+    return describeJob(job).processing;
+  }, [patchEntry, replaceJobs]);
+
+  useEffect(() => {
+    const processing = new Set(entries.filter(({ job, busy }) => !busy && describeJob(job).processing).map(({ job }) => job.id));
+    for (const id of polls.current.keys()) {
+      if (!processing.has(id)) stopPoll(id);
+    }
+    for (const id of processing) {
+      if (!polls.current.has(id)) polls.current.set(id, watchJob(id, readJob, patchEntry));
+    }
+  }, [entries, readJob, patchEntry, stopPoll]);
+
+  const uploadBatch = useCallback(async (batch) => {
+    const ids = new Set(batch.map((upload) => upload.id));
+    const update = (status, error = "") => setUploads((current) => current.map((entry) => ids.has(entry.id) ? { ...entry, status, error } : entry));
+    update("reading");
+    try {
+      const images = [];
+      for (const upload of batch) images.push({ imageDataUrl: await fileToDataUrl(upload.file), name: upload.file.name });
+      update("detecting");
+      const result = await api(API, { method: "POST", body: JSON.stringify({ images }) });
+      const createdJobs = result.jobs || [result];
+      if (!createdJobs.length && result.noClothingDetected) {
+        setNotice({ tone: "complete", text: "No clothing detected", detail: `We couldn’t find a distinct wearable item in ${batch.map((upload) => upload.file.name).join(", ")}. Try a clearer or more tightly framed image.` });
+      }
+      if (createdJobs.length) replaceJobs([], createdJobs);
+      setUploads((current) => current.filter((entry) => !ids.has(entry.id)));
+    } catch (requestError) {
+      update("failed", requestError.message);
+    }
+  }, [replaceJobs]);
+
+  const retryUpload = async (upload) => {
+    if (retryingUploads.current.has(upload.batchId)) return;
+    retryingUploads.current.add(upload.batchId);
+    try { await uploadBatch(uploads.filter((entry) => entry.batchId === upload.batchId)); }
+    finally { retryingUploads.current.delete(upload.batchId); }
+  };
 
   const submitFiles = useCallback(async (files) => {
     if (!setup?.ready) { setOpen(true); return; }
     const images = [...files].filter((file) => file.type.startsWith("image/"));
-    if (!images.length) return;
-    setDragging(false); setError(""); setNotice(null);
-    for (const file of images) {
-      try {
-        const imageDataUrl = await fileToDataUrl(file);
-        const result = await api(API, { method: "POST", body: JSON.stringify({ imageDataUrl, metadata: { name: file.name.replace(/\.[^.]+$/, "") } }) });
-        const createdJobs = result.jobs || [result];
-        if (!createdJobs.length && result.noClothingDetected) {
-          setNotice({ tone: "complete", text: "No clothing detected", detail: `We couldn’t find a distinct wearable item in ${file.name}. Try a clearer or more tightly framed image.` });
-          setOpen(true);
-          continue;
-        }
-        setJobs((current) => [...current, ...createdJobs]);
-        setDrafts((current) => ({ ...current, ...Object.fromEntries(createdJobs.map((job) => [job.id, defaultDraft(job)])) }));
-      } catch (requestError) { setError(requestError.message); }
-    }
-  }, [setup]);
+    setDragging(false); setError(""); setNotice(null); setOpen(true);
+    if (!images.length) { setError("Choose an image file to add clothes."); return; }
+    if (images.length > 12) { setError("Choose up to 12 images together so we can match their views."); return; }
+    const batchId = ++uploadSequence.current;
+    const queued = images.map((file) => ({ id: ++uploadSequence.current, batchId, file, status: "queued", error: "" }));
+    setUploads((current) => [...current, ...queued]);
+    await uploadBatch(queued);
+  }, [setup, uploadBatch]);
 
   useEffect(() => {
     let depth = 0;
@@ -235,76 +365,110 @@ export function WardrobeImportFlow({ onGarmentApproved, onModeledApproved, reque
     return () => { window.removeEventListener("dragenter", onDragEnter); window.removeEventListener("dragover", onDragOver); window.removeEventListener("dragleave", onDragLeave); window.removeEventListener("drop", onDrop); window.removeEventListener("paste", onPaste); };
   }, [submitFiles]);
 
-  const perform = async (job, stage, action, prompt = "", reviewedImageIds = []) => {
-    setBusyId(job.id); setError("");
+  const perform = async (entry, stage, action, data = {}) => {
+    const { job } = entry;
+    const { id } = job;
+    if (pending.current.has(id) || pending.current.has("regroup")) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    pending.current.set(id, controller);
+    stopPoll(id);
+    patchEntry(id, { busy: true, pollError: "" });
+    setError("");
     try {
+      const body = { expectedRevision: job.revision, ...data };
       if (stage === "garment" && action === "approve") {
-        const draft = drafts[job.id];
-        const metadata = { ...draft, secondaryColor: draft.secondaryColor || null, tags: draft.tags.split(",").map((tag) => tag.trim()).filter(Boolean) };
-        await api(`${API}/${job.id}/metadata`, { method: "PATCH", body: JSON.stringify({ metadata }) });
-        const updated = await api(`${API}/${job.id}/stages/garment/approve`, { method: "POST" });
-        setJobs((current) => current.map((item) => item.id === job.id ? updated : item));
-        const wardrobe = await api("/api/import/wardrobe");
-        const storedItem = wardrobe.find((item) => item.id === `import-${job.id}`);
-        if (storedItem) onGarmentApproved?.(storedItem);
-        else throw new Error("The garment was saved, but the item could not be refreshed. Reload the wardrobe to see it.");
-      } else {
-        const actionBody = action === "regenerate" ? { prompt } : stage === "modeled" && action === "approve" ? { reviewedImageIds } : undefined;
-        const updated = await api(`${API}/${job.id}/stages/${stage}/${action}`, { method: "POST", body: actionBody ? JSON.stringify(actionBody) : undefined });
-        const removeFromQueue = action === "reject" || (stage === "modeled" && action === "approve");
-        const remainingJobs = removeFromQueue ? jobs.filter((item) => item.id !== job.id) : null;
-        setJobs((current) => removeFromQueue ? current.filter((item) => item.id !== job.id) : current.map((item) => item.id === job.id ? updated : item));
-        if (removeFromQueue) {
-          setDrafts((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== job.id)));
-          setSelectedReviewId(null);
-          if (!remainingJobs.length) setOpen(false);
-        }
-        if (action === "regenerate") setRegenerationPrompts((current) => ({ ...current, [`${job.id}:${stage}`]: "" }));
-        if (stage === "modeled" && action === "approve") {
-          const wardrobe = await api("/api/import/wardrobe");
-          const storedItem = wardrobe.find((item) => item.id === `import-${job.id}`);
-          if (storedItem) onModeledApproved?.(storedItem);
-          else throw new Error("The modeled photos were saved, but the item could not be refreshed. Reload the wardrobe to see them.");
-        }
+        const draft = entryDraft(entry);
+        body.metadata = { ...draft, secondaryColor: draft.secondaryColor || null, tags: draft.tags.split(",").map((tag) => tag.trim()).filter(Boolean) };
       }
-    } catch (requestError) { setError(requestError.message); }
-    finally { setBusyId(null); }
+      const deleting = action === "delete";
+      const url = deleting ? `${API}/${id}` : `${API}/${id}/stages/${stage}/${action}`;
+      const { storedItem, ...updated } = await api(url, { method: deleting ? "DELETE" : "POST", body: JSON.stringify(body), signal });
+      if (signal.aborted) return;
+      if (action === "approve" && stage !== "crop") {
+        const notify = stage === "garment" ? onGarmentApproved : onModeledApproved;
+        const item = storedItem || await api("/api/import/wardrobe", { signal })
+          .then((records) => records.find((record) => record.id === `import-${id}`))
+          .catch(() => null);
+        if (signal.aborted) return;
+        if (item) notify?.(item);
+        else setError("The item was saved. Reload the wardrobe to see it.");
+      }
+      if (deleting || action === "reject" || (action === "approve" && stage === "modeled") || describeJob(updated).terminal) {
+        replaceJobs([id]);
+      } else {
+        patchEntry(id, { job: updated, prompt: "", tolerance: undefined, ...(action === "approve" ? { edits: undefined } : {}) });
+      }
+    } catch (failure) {
+      if (signal.aborted) return;
+      if (action === "delete" && failure.status === 404) {
+        replaceJobs([id]);
+        return;
+      }
+      setError(failure.message);
+      if (failure.status === 409 || failure.status === 404) {
+        // Show the current review. Never replay an earlier decision on a new image.
+        try { await readJob(id, signal); }
+        catch (refreshError) { if (!signal.aborted) setError(refreshError.message); }
+      }
+    } finally {
+      if (pending.current.get(id) === controller) {
+        pending.current.delete(id);
+        patchEntry(id, { busy: false });
+      }
+    }
   };
 
-  const performCleanup = async (job, action, requestedTolerance) => {
-    setBusyId(job.id); setError("");
+  const regroupReviews = async () => {
+    if (pending.current.size || !regroupableJobs.length) return;
+    const jobIds = regroupableJobs.map((job) => job.id);
+    const controller = new AbortController();
+    const { signal } = controller;
+    pending.current.set("regroup", controller);
+    setRegrouping(true);
+    setError("");
+    setNotice({ tone: "processing", text: "Matching source photos" });
     try {
-      const tolerance = requestedTolerance ?? cleanupTolerances[job.id] ?? job.stages?.garment?.cleanupTolerance ?? 46;
-      const updated = await api(`${API}/${job.id}/stages/garment/cleanup-${action}`, { method: "POST", body: JSON.stringify({ tolerance }) });
-      setJobs((current) => current.map((item) => item.id === job.id ? updated : item));
-      setCleanupTolerances((current) => ({ ...current, [job.id]: updated.stages?.garment?.cleanupTolerance ?? tolerance }));
-      setSelectedReviewId(job.id);
-    } catch (requestError) { setError(requestError.message); }
-    finally { setBusyId(null); }
+      const result = await api(`${API}/regroup`, { method: "POST", body: JSON.stringify({ jobIds }), signal });
+      if (signal.aborted) return;
+      if (result.noClothingDetected) throw new Error("No clothing found. Your current reviews have been kept.");
+      replaceJobs(result.replacedJobIds, result.jobs);
+      setSelectedReviewId(result.jobs[0]?.id || null);
+    } catch (failure) {
+      if (signal.aborted) return;
+      setError(failure.message);
+      if (failure.status === 409) await Promise.allSettled(jobIds.map((id) => readJob(id, signal)));
+    } finally {
+      pending.current.delete("regroup");
+      setRegrouping(false);
+      setNotice(null);
+    }
   };
 
-  const deleteJob = async (job) => {
-    setBusyId(job.id); setError("");
-    try {
-      await api(`${API}/${job.id}`, { method: "DELETE" });
-      const remaining = jobs.filter((item) => item.id !== job.id);
-      setJobs(remaining);
-      setDrafts((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== job.id)));
-      if (selectedReviewId === job.id) setSelectedReviewId(null);
-      if (!remaining.length) setOpen(false);
-    } catch (requestError) { setError(requestError.message); }
-    finally { setBusyId(null); }
-  };
-
-  const active = jobs[jobs.length - 1];
+  const jobs = entries.map(({ job }) => job);
+  const cards = entries.map((entry) => ({ ...entry, status: describeEntry(entry) }));
+  const latest = cards.at(-1);
+  const active = latest?.job;
   const setupRequired = setup?.ready === false;
-  const activeStatus = setupRequired ? { tone: "error", text: "Setup required" } : active ? deriveStatus(active) : notice;
-  const readyCount = jobs.filter((job) => deriveStatus(job).tone === "ready").length;
-  const selectedReviewJob = jobs.find((job) => job.id === selectedReviewId && (reviewStageFor(job) || hasCleanupFailure(job)));
-  const reviewJob = selectedReviewJob || jobs.find((job) => reviewStageFor(job)) || jobs.find((job) => hasCleanupFailure(job)) || active;
-  const reviewStage = reviewJob ? reviewStageFor(reviewJob) : null;
-  const progress = 0;
-  const hasImportActivity = Boolean(jobs.length || notice || setupRequired);
+  const pendingUploads = uploads.filter((upload) => upload.status !== "failed");
+  const activeUpload = pendingUploads.find((upload) => upload.status !== "queued") || pendingUploads[0];
+  const uploadText = activeUpload ? describeUpload(activeUpload).label : "";
+  const activeStatus = setupRequired ? { tone: "error", text: "Setup required" }
+    : notice?.tone === "processing" ? notice
+    : activeUpload ? { tone: "processing", text: `${uploadText}${pendingUploads.length > 1 ? ` · ${pendingUploads.length} images remaining` : ""}` }
+    : uploads.length ? { tone: "error", text: "Upload needs attention" }
+    : error ? { tone: "error", text: "Import needs attention" }
+    : latest?.status || notice;
+  const readyCount = cards.filter(({ status }) => status.reviewStage).length;
+  const review = cards.find(({ job, status }) => job.id === selectedReviewId && (status.reviewStage || status.cleanup))
+    || cards.find(({ status }) => status.reviewStage)
+    || cards.find(({ status }) => status.cleanup)
+    || latest;
+  const reviewJob = review?.job;
+  const reviewStage = review?.status.reviewStage;
+  const regroupableJobs = getUntouchedReviewBatch(jobs, reviewJob);
+  const busy = regrouping || entries.some((entry) => entry.busy);
+  const hasImportActivity = Boolean(uploads.length || jobs.length || notice || error || setupRequired);
 
   return (
     <>
@@ -312,19 +476,63 @@ export function WardrobeImportFlow({ onGarmentApproved, onModeledApproved, reque
       <div className="import-drop-overlay" data-active={dragging && !setupRequired} aria-hidden={!dragging || setupRequired}><div className="import-drop-target is-over"><UploadSimple size={34} weight="light" /><h2>Drop clothing images</h2><p>A single garment or a photo of a full outfit works. Your wardrobe stays exactly where you left it.</p></div></div>
       <aside className={`import-tray${hasImportActivity ? " is-expanded" : ""}`} aria-label="Wardrobe imports">
         <button className="import-tray__button" type="button" onClick={() => setupRequired || hasImportActivity ? setOpen(true) : inputRef.current?.click()} aria-label={setupRequired ? "Open setup instructions" : hasImportActivity ? "Open import progress" : "Add clothes"}>{activeStatus?.tone === "processing" ? <SpinnerGap size={19} className="import-spinner" /> : activeStatus?.tone === "error" ? <WarningCircle size={19} /> : readyCount ? <span>{readyCount}</span> : notice ? <X size={18} /> : <Plus size={19} />}</button>
-        <div className="import-tray__actions">{active && <img className="import-tray__preview" src={active.stages?.garment?.assetUrl || active.stages?.garment?.failedAssetUrl || active.stages?.crop?.assetUrl || active.originalAssetUrl} alt="" />}<span className="import-tray__label">{activeStatus?.text || "Add clothes"}</span>{!setupRequired && <button className="import-icon-button" type="button" onClick={() => inputRef.current?.click()} aria-label="Choose images"><UploadSimple size={17} /></button>}</div>
+        <div className="import-tray__actions">{active && <img className="import-tray__preview" src={active.stages?.garment?.assetUrl || active.stages?.garment?.failedAssetUrl || active.stages?.crop?.assetUrl || active.originalAssetUrl} alt="" />}<span className="import-tray__label" role="status">{activeStatus?.text || "Add clothes"}</span>{!setupRequired && <button className="import-icon-button" type="button" onClick={() => inputRef.current?.click()} aria-label="Choose images"><UploadSimple size={17} /></button>}</div>
       </aside>
       <div className="import-popover-backdrop" data-open={open} onMouseDown={(event) => event.target === event.currentTarget && setOpen(false)}>
         <section className="import-popover" role="dialog" aria-modal="true" aria-labelledby="import-title">
-          <header className="import-popover__header"><div><p className="import-popover__eyebrow">Wardrobe import</p><h2 className="import-popover__title" id="import-title">{readyCount ? `${readyCount} ready for review` : activeStatus?.tone === "error" ? "Import needs attention" : jobs.length ? "Preparing new pieces" : notice?.text || "Add to your wardrobe"}</h2></div><button className="import-icon-button" type="button" onClick={() => setOpen(false)} aria-label="Close import progress"><X size={20} /></button></header>
-          {!jobs.length ? setupRequired ? <div className="import-drop-target import-setup-warning"><WarningCircle size={30} /><h2>Setup required</h2><p>Add your OpenAI API key to <code>.env</code> and a PNG reference photo of yourself at <code>{setup.modelReference || "data/model-reference.png"}</code>, then restart the app.</p></div> : <div className="import-drop-target"><UploadSimple size={28} /><h2>{notice ? "Try another image" : "Choose or paste an image"}</h2><p>{notice?.detail || "We’ll isolate each clothing item, suggest its details, and hold everything for your approval."}</p><button className="import-button import-button--primary" disabled={!setup?.ready} onClick={() => { setNotice(null); inputRef.current?.click(); }}>Choose images</button></div> : (
+          <header className="import-popover__header"><div><p className="import-popover__eyebrow">Wardrobe import</p><h2 className="import-popover__title" id="import-title">{regrouping ? "Matching source photos" : activeUpload ? "Finding clothing" : readyCount ? `${readyCount} ready for review` : activeStatus?.tone === "error" ? "Import needs attention" : jobs.length ? "Preparing new pieces" : notice?.text || "Add to your wardrobe"}</h2></div><button className="import-icon-button" type="button" onClick={() => setOpen(false)} aria-label="Close import progress"><X size={20} /></button></header>
+          {uploads.length > 0 && <div className="import-upload-list" aria-label="Image uploads">
+            {uploads.map((upload) => <article className="import-upload" key={upload.id}>
+              {upload.status === "failed" ? <WarningCircle size={22} /> : <SpinnerGap size={22} className="import-spinner" />}
+              <div className="import-card__body"><h3 className="import-card__title">{upload.file.name}</h3>
+                <p className="import-card__detail" role={upload.status === "failed" ? "alert" : "status"}>{describeUpload(upload).detail}</p>
+              </div>
+              {upload.status === "failed" && <div className="import-card__actions"><button className="import-button" onClick={() => retryUpload(upload)}><ArrowCounterClockwise size={14} /> Retry upload</button><button className="import-icon-button" aria-label={`Dismiss failed upload ${upload.file.name}`} onClick={() => setUploads((current) => current.filter((entry) => entry.id !== upload.id))}><X size={16} /></button></div>}
+            </article>)}
+          </div>}
+          {!jobs.length && !uploads.length ? setupRequired ? <div className="import-drop-target import-setup-warning"><WarningCircle size={30} /><h2>Setup required</h2><p>Add your OpenAI API key to <code>.env</code> and a PNG reference photo of yourself at <code>{setup.modelReference || "data/model-reference.png"}</code>, then restart the app.</p></div> : <div className="import-drop-target"><UploadSimple size={28} /><h2>{notice ? "Try another image" : "Choose or paste an image"}</h2><p>{notice?.detail || "We’ll isolate each clothing item, suggest its details, and hold everything for your approval."}</p><button className="import-button import-button--primary" disabled={!setup?.ready} onClick={() => { setNotice(null); inputRef.current?.click(); }}>Choose images</button></div> : jobs.length > 0 ? (
             <>
-              <div className={`import-progress${activeStatus?.tone !== "processing" ? " is-reviewing" : progress < 100 ? " is-indeterminate" : ""}`}><div className="import-progress__meta"><span>{activeStatus?.text}</span><span>{jobs.length} {jobs.length === 1 ? "item" : "items"}</span></div>{activeStatus?.tone === "processing" && <div className="import-progress__track"><div className="import-progress__bar" style={{ "--import-progress": `${progress}%` }} /></div>}</div>
-              {reviewJob && reviewStage ? <ReviewEditor job={reviewJob} stage={reviewStage} draft={drafts[reviewJob.id] || defaultDraft(reviewJob)} setDraft={(draft) => setDrafts((current) => ({ ...current, [reviewJob.id]: draft }))} regenPrompt={regenerationPrompts[`${reviewJob.id}:${reviewStage}`] || ""} setRegenPrompt={(prompt) => setRegenerationPrompts((current) => ({ ...current, [`${reviewJob.id}:${reviewStage}`]: prompt }))} busy={busyId === reviewJob.id} onAction={(action, prompt, imageIds) => perform(reviewJob, reviewStage, action, prompt, imageIds)} /> : reviewJob && hasCleanupFailure(reviewJob) ? <CleanupEditor job={reviewJob} tolerance={cleanupTolerances[reviewJob.id] ?? reviewJob.stages.garment.cleanupTolerance ?? 46} setTolerance={(tolerance) => setCleanupTolerances((current) => ({ ...current, [reviewJob.id]: tolerance }))} busy={busyId === reviewJob.id} onPreview={(tolerance) => performCleanup(reviewJob, "preview", tolerance)} onAccept={() => performCleanup(reviewJob, "accept")} /> : null}
-              <div className="import-card-list">{jobs.map((job) => { const status = deriveStatus(job); const itemName = drafts[job.id]?.name || job.metadata?.name || "New piece"; const failedStage = job.stages?.garment?.status === "failed" ? "garment" : job.stages?.modeled?.status === "failed" ? "modeled" : null; return <article className={`import-card is-${status.tone}${reviewJob?.id === job.id ? " is-selected" : ""}`} key={job.id}><img className="import-card__image" src={job.stages?.garment?.assetUrl || job.stages?.garment?.failedAssetUrl || job.stages?.crop?.assetUrl || job.originalAssetUrl} alt="" /><div className="import-card__body"><h3 className="import-card__title">{itemName}</h3><p className="import-card__detail import-card__detail--status" data-tone={status.tone}>{status.tone === "error" ? status.detail : status.text}</p></div><div className="import-card__actions">{status.tone === "ready" && <button className="import-icon-button" onClick={() => { setSelectedReviewId(job.id); setOpen(true); }} aria-label={`Review ${itemName}`}><Check size={17} /></button>}{failedStage && <button className="import-button import-card__retry" disabled={busyId === job.id} onClick={() => perform(job, failedStage, "regenerate", "")}><ArrowCounterClockwise size={14} /> Retry</button>}<button className="import-icon-button import-card__delete" disabled={busyId === job.id} onClick={() => deleteJob(job)} aria-label={`Delete ${itemName} from import queue`}><Trash size={16} /></button></div></article>; })}</div>
-              <div className="import-actions"><button className="import-button" onClick={() => inputRef.current?.click()}><Plus size={14} /> Add another</button></div>
+              <div className={`import-progress${activeStatus?.tone === "processing" ? " is-indeterminate" : " is-reviewing"}`}>
+                <div className="import-progress__meta"><span>{activeStatus?.text}</span><span>{jobs.length} {jobs.length === 1 ? "item" : "items"}</span></div>
+                {activeStatus?.tone === "processing" && <div className="import-progress__track"><div className="import-progress__bar" /></div>}
+              </div>
+              {reviewStage ? <ReviewEditor
+                key={`${reviewJob.id}:${reviewJob.revision}`}
+                job={reviewJob} stage={reviewStage} draft={entryDraft(review)}
+                setDraft={(draft) => patchEntry(reviewJob.id, { edits: draftEdits(reviewJob, draft) })}
+                regenPrompt={review.prompt || ""} setRegenPrompt={(prompt) => patchEntry(reviewJob.id, { prompt })}
+                busy={review.busy || regrouping}
+                onAction={(action, prompt, reviewedImageIds) => perform(review, reviewStage, action, action === "regenerate" ? { prompt }
+                  : action === "approve" && reviewStage === "modeled" ? { reviewedImageIds } : {})}
+              /> : review?.status.cleanup ? <CleanupEditor
+                key={reviewJob.id}
+                job={reviewJob} tolerance={review.tolerance ?? reviewJob.stages.garment.cleanupTolerance ?? 46}
+                setTolerance={(tolerance) => patchEntry(reviewJob.id, { tolerance })}
+                busy={review.busy || regrouping}
+                onPreview={(tolerance) => perform(review, "garment", "cleanup-preview", { tolerance })}
+                onAccept={(tolerance) => perform(review, "garment", "cleanup-accept", { tolerance })}
+              /> : null}
+              <div className="import-card-list">{cards.map((entry) => {
+                const { job, status } = entry;
+                const itemName = entry.edits?.name || job.metadata?.name || "New piece";
+                return <article className={`import-card is-${status.tone}${reviewJob?.id === job.id ? " is-selected" : ""}`} key={job.id}>
+                  <img className="import-card__image" src={job.stages?.garment?.assetUrl || job.stages?.garment?.failedAssetUrl || job.stages?.crop?.assetUrl || job.originalAssetUrl} alt="" />
+                  <div className="import-card__body">
+                    <h3 className="import-card__title">{itemName}</h3>
+                    <p className="import-card__detail import-card__detail--status" data-tone={status.tone}>{status.detail || status.text}</p>
+                    {job.sourceImages?.length > 1 && <p className="import-card__detail">{job.sourceImages.length} source photos</p>}
+                  </div>
+                  <div className="import-card__actions">
+                    {status.reviewStage && <button className="import-icon-button" onClick={() => { setSelectedReviewId(job.id); setOpen(true); }} aria-label={`Review ${itemName}`}><Check size={17} /></button>}
+                    {status.failedStage && status.failedStage !== "crop" && <button className="import-button import-card__retry" disabled={entry.busy || regrouping} onClick={() => perform(entry, status.failedStage, "regenerate", { prompt: "" })}><ArrowCounterClockwise size={14} /> Retry</button>}
+                    <button className="import-icon-button import-card__delete" disabled={entry.busy || regrouping} onClick={() => perform(entry, null, "delete")} aria-label={`Delete ${itemName} from import queue`}><Trash size={16} /></button>
+                  </div>
+                </article>;
+              })}</div>
+              <div className="import-actions">{regroupableJobs.length > 0 && <button className="import-button" disabled={busy || pendingUploads.length > 0} onClick={regroupReviews}>{regrouping ? <SpinnerGap size={14} className="import-spinner" /> : <ArrowCounterClockwise size={14} />} Review this upload again</button>}<button className="import-button" onClick={() => inputRef.current?.click()}><Plus size={14} /> Add another</button></div>
             </>
-          )}
+          ) : null}
+          {notice && (jobs.length > 0 || uploads.length > 0) && <p className="import-status" role="status">{notice.detail || notice.text}</p>}
           {error && <p className="import-status is-error" role="alert">{error}</p>}
         </section>
       </div>

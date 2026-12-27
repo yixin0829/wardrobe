@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
+import { createHookHarness, findElement as find } from "./helpers/react-harness.mjs";
 import React from "react";
 import { transformWithEsbuild } from "vite";
 
@@ -18,51 +18,7 @@ const response = (photos, error) => ({ ok: !error, json: async () => error ? { e
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const photo = (rating = "up", versionId = "v1") => ({ versionId, mode: "default", feedback: rating ? { rating, comment: "Existing note" } : null });
 
-// Drive the real components/hooks with persistent hook slots and controlled
-// network responses. No DOM, app server, user records, or image generation.
-function harness(fetch = () => assert.fail("Unexpected network request")) {
-  const slots = [];
-  let cursor = 0;
-  let effects = [];
-  const same = (a, b) => a && b && a.length === b.length && a.every((value, i) => Object.is(value, b[i]));
-  const hooks = {
-    ...React,
-    useState(initial) {
-      const i = cursor++;
-      slots[i] ||= { value: typeof initial === "function" ? initial() : initial };
-      return [slots[i].value, (value) => { slots[i].value = typeof value === "function" ? value(slots[i].value) : value; }];
-    },
-    useRef(value) { const i = cursor++; slots[i] ||= { current: value }; return slots[i]; },
-    useEffect(effect, deps) {
-      const i = cursor++;
-      if (!same(slots[i]?.deps, deps)) {
-        effects.push(() => { slots[i]?.cleanup?.(); slots[i] = { deps, cleanup: effect() }; });
-      }
-    },
-    useCallback(callback, deps) {
-      const i = cursor++;
-      if (!same(slots[i]?.deps, deps)) slots[i] = { deps, callback };
-      return slots[i].callback;
-    },
-    useId() { return `id-${cursor++}`; },
-  };
-  const module = { exports: {} };
-  runInNewContext(code, {
-    module, exports: module.exports, React, fetch, AbortController, setInterval, clearInterval,
-    require: (name) => name === "react" ? hooks : name === "./photo-actions.css" ? {} : new Proxy({}, { get: () => () => null }),
-  });
-  return {
-    ...module.exports,
-    render(fn, ...args) { cursor = 0; effects = []; const result = fn(...args); for (const effect of effects) effect(); return result; },
-    close() { for (const slot of slots) slot?.cleanup?.(); },
-  };
-}
-function find(node, predicate) {
-  if (!React.isValidElement(node)) return null;
-  if (predicate(node)) return node;
-  for (const child of React.Children.toArray(node.props.children)) { const found = find(child, predicate); if (found) return found; }
-  return null;
-}
+function harness(fetch) { return createHookHarness(code, { fetch }); }
 const thumb = (tree, rating) => find(tree, (node) => node.type === "button" && node.props["aria-label"] === (rating === "up" ? "Like this photo" : "Dislike this photo"));
 const dialog = (tree) => find(tree, (node) => typeof node.type === "function" && node.type.name === "PhotoDialog");
 
@@ -202,4 +158,70 @@ test("responses from the previous target cannot overwrite or unlock a newer muta
   assert.equal(state.photos[0].feedback, null);
   assert.equal(state.pending, false);
   h.close();
+});
+
+function timers() {
+  const active = new Map();
+  return {
+    globals: {
+      setTimeout(callback, delay) { active.set(callback, delay); return callback; },
+      clearTimeout(callback) { active.delete(callback); },
+    },
+    run(delay) {
+      assert.equal(active.size, 1);
+      const [[callback, expected]] = active;
+      assert.equal(expected, delay);
+      active.delete(callback);
+      return callback();
+    },
+    get count() { return active.size; },
+  };
+}
+
+test("slow photo polling waits for completion and stops when generation finishes", async (t) => {
+  const clock = timers();
+  const slow = deferred();
+  const generating = { ...photo(), generating: true };
+  const calls = [];
+  const h = createHookHarness(code, {
+    globals: clock.globals,
+    fetch: async (_url, options) => {
+      calls.push(options.signal);
+      if (calls.length === 2) return slow.promise;
+      return response([calls.length === 1 ? generating : photo(null, "v2")]);
+    },
+  });
+  t.after(() => h.close());
+  const render = () => h.render(h.usePhotoCollection, "item", "a");
+  render();
+  await settle();
+  const pending = render();
+  const first = clock.run(2000);
+  assert.equal(clock.count, 0);
+  await pending.refresh();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].aborted, false);
+  slow.resolve(response([generating]));
+  await first;
+  render();
+  await clock.run(2000);
+  assert.equal(render().photos[0].versionId, "v2");
+  assert.equal(clock.count, 0);
+});
+
+test("Undo stops scheduling ticks exactly at the server deadline", (t) => {
+  const clock = timers();
+  let now = 10000;
+  const h = createHookHarness(code, { globals: { ...clock.globals, Date: { now: () => now, parse: Date.parse } } });
+  t.after(() => h.close());
+  const props = { collection: {}, photo: { ...photo(), undo: { expiresAt: new Date(now + 650).toISOString(), previousVersionId: "v0" } } };
+  const undo = () => find(h.render(h.PhotoActions, props), (node) => node.props["aria-label"] === "Undo photo regeneration");
+  assert.ok(undo());
+  now += 500;
+  clock.run(500);
+  assert.ok(undo());
+  now += 150;
+  clock.run(150);
+  assert.equal(undo(), null);
+  assert.equal(clock.count, 0);
 });

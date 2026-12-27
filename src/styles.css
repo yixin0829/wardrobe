@@ -38,6 +38,7 @@ button { font: inherit; }
 .gallery-pane { min-width: 0; }
 
 .gallery-header {
+  --gallery-header-top: 60px;
   padding: 60px 56px 0;
 }
 
@@ -915,7 +916,7 @@ button { font: inherit; }
 }
 
 @media (max-width: 860px) {
-  .gallery-header { padding: 38px 24px 0; }
+  .gallery-header { --gallery-header-top: 38px; padding: 38px 24px 0; }
   .category-nav { width: 100%; margin: 38px 0 0; }
   .category-nav button { min-height: 38px; padding: 9px 15px; font-size: 11px; }
   .gallery-grid {
@@ -950,7 +951,7 @@ button { font: inherit; }
 }
 
 @media (max-width: 520px) {
-  .gallery-header { padding: max(24px, env(safe-area-inset-top)) 18px 0; }
+  .gallery-header { --gallery-header-top: 24px; padding: max(24px, env(safe-area-inset-top)) 18px 0; }
   .piece-count { font-size: 12px; }
   .category-nav { margin: 24px 0 0; }
   .category-nav button { min-height: 44px; padding: 9px 14px; font-size: 10px; }
@@ -960,7 +961,7 @@ button { font: inherit; }
     padding: 22px 12px 40px;
   }
   .gallery-item { aspect-ratio: .72; }
-  .viewer { padding: max(24px, env(safe-area-inset-top)) 22px max(28px, env(safe-area-inset-bottom)); }
+  .viewer { padding: max(24px, var(--viewer-safe-top, env(safe-area-inset-top))) 22px max(28px, env(safe-area-inset-bottom)); }
   .modeled-hero { flex-basis: 360px; height: 360px; }
   .modeled-hero-photo { height: 326px; object-position: 49% 43%; }
   .modeled-carousel--hero { height: 326px; }
@@ -993,5 +994,47 @@ button { font: inherit; }
   .viewer.shake {
     animation: none;
     box-shadow: inset 3px 0 0 var(--accent), -18px 0 50px rgba(25, 24, 22, .08);
+  }
+}
+
+.standalone-top-strip { display: none; }
+
+/* Keep the iOS standalone top edge solid as content scrolls beneath it.
+   11px exceeds WebKit's small-box edge-color threshold when the safe area is 0.
+   This is a rendering workaround; native behavior still needs device testing. */
+html.is-ios-standalone {
+  --standalone-top-inset: max(11px, env(safe-area-inset-top, 0px));
+  --viewer-safe-top: 0px;
+}
+
+.is-ios-standalone .standalone-top-strip {
+  display: block;
+  position: fixed;
+  inset: 0 0 auto;
+  height: var(--standalone-top-inset);
+  background: var(--paper);
+  pointer-events: none;
+  z-index: 100;
+}
+
+.is-ios-standalone .gallery-header {
+  padding-top: max(var(--gallery-header-top), var(--standalone-top-inset));
+}
+
+.is-ios-standalone .viewer-overlay { top: var(--standalone-top-inset); }
+.is-ios-standalone .viewer-entry {
+  height: calc(100vh - var(--standalone-top-inset));
+  height: calc(100dvh - var(--standalone-top-inset));
+}
+
+/* Fit import panels inside the area below the strip, including short viewports.
+   Preserve the existing centered gutters and mobile bottom-sheet height cap. */
+.is-ios-standalone .import-popover-backdrop { top: var(--standalone-top-inset); }
+.is-ios-standalone .import-popover {
+  max-height: min(760px, calc(100dvh - var(--standalone-top-inset) - 48px));
+}
+@media (max-width: 640px) {
+  .is-ios-standalone .import-popover {
+    max-height: min(88dvh, 760px, calc(100dvh - var(--standalone-top-inset)));
   }
 }

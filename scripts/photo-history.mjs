@@ -42,8 +42,9 @@ export function createPhotoHistoryStore(dataDir, now = Date.now) {
   async function transaction(operation) {
     return withLibraryLock(file, async () => {
       const history = await read();
-      const result = await operation(history);
-      await atomicJson(file, history);
+      const checkpoint = () => atomicJson(file, history);
+      const result = await operation(history, checkpoint);
+      await checkpoint();
       return result;
     });
   }
@@ -83,10 +84,33 @@ export function createPhotoHistoryStore(dataDir, now = Date.now) {
     entry.events.push(value);
     return value;
   }
+  // Publication writes its intent to history before the catalog swap. On a
+  // restart the catalog proves whether the swap happened, including for Undo.
+  function resolveActivation(entry, signature) {
+    const pending = entry.pendingActivation;
+    if (!pending) return;
+    const version = entry.versions.find((candidate) => candidate.id === pending.versionId);
+    const published = version && signature === `${version.image}:${version.sha256}`;
+    if (published) {
+      entry.activeVersionId = version.id;
+      entry.sourceSignature = signature;
+      if (pending.action === "undo") {
+        entry.undo = null;
+        event(entry, "undo", { versionId: pending.fromVersionId, fromVersionId: pending.fromVersionId, toVersionId: version.id });
+      } else {
+        entry.undo = { previousVersionId: pending.fromVersionId, newVersionId: version.id, expiresAt: pending.expiresAt };
+        entry.job = { ...entry.job, status: "complete", completedAt: time(), error: null };
+      }
+    } else if (pending.action === "regenerate" && entry.job?.id === pending.jobId) {
+      entry.job = { ...entry.job, status: "failed", error: "Photo publication was interrupted. The wardrobe photo was kept." };
+    }
+    delete entry.pendingActivation;
+  }
   // Called inside a history transaction. Before dropping a catalog source,
   // verify its bytes even if the version was indexed on an earlier visit.
   async function capture(entry, source, context, preserve = false) {
     const { image, bytes, sha256, signature } = source;
+    resolveActivation(entry, signature);
     const known = entry.sourceSignature === signature
       ? entry.versions.find((version) => version.id === entry.activeVersionId)
       : entry.versions.find((version) => version.image === image && version.status === "accepted")
@@ -140,7 +164,7 @@ export function createPhotoHistoryStore(dataDir, now = Date.now) {
       versions: entry.versions.map((version) => ({ ...version })),
     };
   }
-  return { directory, file, assets, now, time, read, transaction, target, archive, archiveItem, capture, preservePhoto, event, publicPhoto };
+  return { directory, file, assets, now, time, read, transaction, target, archive, archiveItem, capture, preservePhoto, event, resolveActivation, publicPhoto };
 }
 
 export async function captureCurrentPhoto({ dataDir, kind, targetId, mode = "default", image, context = {}, now = Date.now }) {
@@ -148,7 +172,7 @@ export async function captureCurrentPhoto({ dataDir, kind, targetId, mode = "def
   const store = createPhotoHistoryStore(dataDir, now);
   // Most reads find the photo already captured; skip the locked index rewrite.
   const captured = store.target(await store.read(), kind, targetId, mode, false);
-  if (captured?.sourceSignature === source.signature) return store.publicPhoto(captured);
+  if (captured?.sourceSignature === source.signature && !captured.pendingActivation) return store.publicPhoto(captured);
   return store.transaction(async (history) => {
     const entry = store.target(history, kind, targetId, mode);
     await store.capture(entry, source, context);
@@ -186,7 +210,12 @@ export async function archiveGeneratedPhoto({ dataDir, kind, targetId, mode = "d
   return store.transaction(async (history) => {
     const entry = store.target(history, kind, targetId, mode);
     const version = await store.archive(entry, bytes, { source: "agent", ...metadata });
-    if (activate) { entry.activeVersionId = version.id; entry.undo = null; }
+    if (activate) {
+      entry.activeVersionId = version.id;
+      entry.sourceSignature = `${version.image}:${version.sha256}`;
+      entry.undo = null;
+      delete entry.pendingActivation;
+    }
     return version;
   });
 }

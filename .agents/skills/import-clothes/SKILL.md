@@ -109,7 +109,7 @@ For each generated item, crop the strongest view with about 12% padding and pres
 
 ### 4. Generate evidence-bound cutouts
 
-Use Imagegen with the primary crop and only a genuinely complementary second crop. Ask for the complete empty item centered on a perfectly uniform chroma background with generous padding and no shadow. State the exact source-supported construction and all uncertain details that must be omitted.
+Use Imagegen with the primary crop and only a genuinely complementary second crop. Ask for the complete empty item centered on a perfectly uniform chroma background with generous padding and no shadow. For shoes, use the shoe composition instruction from `buildGarmentPrompt` in `scripts/import-job-api.mjs`. State the exact source-supported construction and all uncertain details that must be omitted.
 
 Default to `#00ff00`; use `#ff00ff` for green garments unless magenta is prominent. Otherwise choose a maximally distant saturated RGB key. Never use a key color present in the garment.
 

@@ -352,12 +352,15 @@ function ItemViewer({ item, onClose, onPhotoChange, onSave, onDelete, onCreateMo
   const [sampling, setSampling] = useState(null);
   const [sampleStatus, setSampleStatus] = useState("");
   const [palette, setPalette] = useState(item.palette || []);
-  const [draft, setDraft] = useState(() => itemDraft(item));
-  const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [saveError, setSaveError] = useState("");
-  const [creatingModeled, setCreatingModeled] = useState(false);
-  const [modeledError, setModeledError] = useState("");
+  // The viewer is keyed by item ID. A new photo for the same item must not
+  // replace a draft, and a successful save should show the canonical metadata.
+  const [edits, setEdits] = useState(null);
+  const draft = edits ?? itemDraft(item);
+  const setDraft = (update) => setEdits((current) =>
+    typeof update === "function" ? update(current ?? itemDraft(item)) : update);
+  const [action, setAction] = useState(null);
+  const [actionError, setActionError] = useState("");
+  const actionPending = useRef(false);
   const [shaking, setShaking] = useState(false);
   const [closeBlocked, setCloseBlocked] = useState(false);
   const photoCollection = usePhotoCollection("item", item.id);
@@ -376,7 +379,9 @@ function ItemViewer({ item, onClose, onPhotoChange, onSave, onDelete, onCreateMo
   const activePhoto = photoCollection.photos.find((photo) => photo.mode === activePhotoMode);
   const hasModeledImage = modeledImages.length > 0;
   const canCreateModeledLooks = expectedModes.some((mode) => !savedModeledImages.some((image) => image.mode === mode));
-  const pending = saving || deleting || creatingModeled;
+  const pending = action !== null;
+  const saving = action === "save";
+  const creatingModeled = action === "model";
   const pieceRotation = useMemo(() => {
     const hash = [...item.id].reduce((total, character) => total + character.charCodeAt(0), 0);
     return `${(hash % 9) - 4}deg`;
@@ -427,65 +432,50 @@ function ItemViewer({ item, onClose, onPhotoChange, onSave, onDelete, onCreateMo
     };
 
     document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [requestClose, sampling]);
+
+  useEffect(() => {
     document.body.classList.add("viewer-open");
     closeButtonRef.current?.focus({ preventScroll: true });
     return () => {
-      document.removeEventListener("keydown", onKeyDown);
       document.body.classList.remove("viewer-open");
       clearTimeout(shakeTimerRef.current);
     };
-  }, [requestClose, sampling]);
+  }, []);
 
   useEffect(() => {
     if (!isDirty) setCloseBlocked(false);
   }, [isDirty]);
 
-  useEffect(() => {
-    setSampling(null);
-    setSampleStatus("");
-    setPalette(item.palette || []);
-    setDraft(itemDraft(item));
-    setSaveError("");
-    setModeledError("");
-  }, [item]);
-
-  const cancelEditing = () => {
-    setDraft(itemDraft(item));
-    setSampling(null);
-    setSampleStatus("");
-    onClose();
-  };
-
-  const saveEditing = async () => {
-    if (pending) return;
-    setSaving(true);
-    setSaveError("");
+  const runAction = async (kind, operation) => {
+    if (actionPending.current) return;
+    actionPending.current = true;
+    setAction(kind);
+    setActionError("");
     try {
-      await onSave({ ...item, ...draft, name: draft.name.trim(), tags: draft.tags.map((tag) => tag.trim()).filter(Boolean) });
-      setSampling(null);
-      setSampleStatus("Changes saved.");
+      await operation();
     } catch (requestError) {
-      setSaveError(requestError.message);
-    } finally { setSaving(false); }
+      setActionError(requestError.message);
+    } finally {
+      actionPending.current = false;
+      setAction(null);
+    }
   };
 
-  const deleteCurrentItem = async () => {
-    if (pending) return;
-    setDeleting(true);
-    setSaveError("");
-    try { await onDelete(item.id); }
-    catch (requestError) { setSaveError(requestError.message); }
-    finally { setDeleting(false); }
-  };
-
-  const createModeledLooks = async () => {
-    if (pending || isDirty || !canCreateModeledLooks) return;
-    setCreatingModeled(true);
-    setModeledError("");
+  const saveEditing = () => runAction("save", async () => {
+    await onSave({ ...item, ...draft, name: draft.name.trim(), tags: draft.tags.map((tag) => tag.trim()).filter(Boolean) });
+    setEdits(null);
     setSampling(null);
-    try { await onCreateModeled(item.id); }
-    catch (requestError) { setModeledError(requestError.message); }
-    finally { setCreatingModeled(false); }
+    setSampleStatus("Changes saved.");
+  });
+
+  const createModeledLooks = () => {
+    if (isDirty || !canCreateModeledLooks) return;
+    return runAction("model", () => {
+      setSampling(null);
+      return onCreateModeled(item.id);
+    });
   };
 
   const handleImageLoad = (event) => {
@@ -591,15 +581,14 @@ function ItemViewer({ item, onClose, onPhotoChange, onSave, onDelete, onCreateMo
         </div>}
 
         {closeBlocked && <p className="unsaved-notice" role="status">Save or cancel changes before closing.</p>}
-        {saveError && <p className="save-error" role="alert">{saveError}</p>}
-        {modeledError && <p className="save-error" role="alert">{modeledError}</p>}
+        {actionError && <p className="save-error" role="alert">{actionError}</p>}
 
         <div className="viewer-actions">
-          <button className="delete-button" type="button" disabled={pending} onClick={deleteCurrentItem}>
-            <Trash size={15} weight="regular" aria-hidden="true" /> {deleting ? "Deleting…" : "Delete"}
+          <button className="delete-button" type="button" disabled={pending} onClick={() => runAction("delete", () => onDelete(item.id))}>
+            <Trash size={15} weight="regular" aria-hidden="true" /> Delete
           </button>
           <span className="action-spacer" />
-          <button className="secondary-button" type="button" disabled={pending} onClick={cancelEditing}>Cancel</button>
+          <button className="secondary-button" type="button" disabled={pending} onClick={onClose}>Cancel</button>
           <button className="primary-button" type="button" disabled={pending || !draft.name.trim()} onClick={saveEditing}>
             <Check size={15} weight="bold" aria-hidden="true" /> {saving ? "Saving…" : "Save"}
           </button>
@@ -618,24 +607,39 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [requestedJob, setRequestedJob] = useState(null);
+  const [removedJobId, setRemovedJobId] = useState(null);
   const [collectionTab, setCollectionTab] = useState("wardrobe");
 
+  // Deliver each removal once, including when a reimport reuses the same ID.
   useEffect(() => {
-    fetch("/api/import/wardrobe", { cache: "no-store" })
+    if (removedJobId) setRemovedJobId(null);
+  }, [removedJobId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/import/wardrobe", { cache: "no-store", signal: controller.signal })
       .then((response) => {
         if (!response.ok) throw new Error("Could not load the wardrobe.");
         return response.json();
       })
       .then((loadedItems) => {
+        if (controller.signal.aborted) return;
         const edits = readEdits();
         const deleted = readDeletedItems();
         // Imported IDs can be reused by the CLI. Only local pieces need a
         // deletion marker, since the server already excludes deleted items.
         const visibleItems = loadedItems.filter((item) => item.id.startsWith("import-") || !deleted.has(item.id));
-        setItems(visibleItems.map((item) => ({ ...item, ...(edits[item.id] || {}) })));
+        // An approval in the import tray can finish before this initial read.
+        const initial = visibleItems.map((item) => ({ ...item, ...(edits[item.id] || {}) }));
+        setItems((current) => {
+          const latest = new Map(initial.map((item) => [item.id, item]));
+          for (const item of current) latest.set(item.id, item);
+          return [...latest.values()];
+        });
       })
-      .catch((requestError) => setError(requestError.message))
-      .finally(() => setLoading(false));
+      .catch((requestError) => { if (!controller.signal.aborted) setError(requestError.message); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
   }, []);
 
   const selectedItem = items.find((item) => item.id === selectedId) || null;
@@ -678,6 +682,8 @@ export function App() {
           throw new Error(failure.error || "Could not delete the imported item.");
         }
       }
+      const item = items.find((entry) => entry.id === id);
+      setRemovedJobId(item?.importJobId || id.slice("import-".length));
     } else {
       persistDeletedItem(id);
     }
@@ -766,8 +772,8 @@ export function App() {
         </>}
       </main>
 
-      {selectedItem && <ItemViewer item={selectedItem} onClose={() => setSelectedId(null)} onPhotoChange={updatePhoto} onSave={saveItem} onDelete={deleteItem} onCreateModeled={createModeledLooks} />}
-      <WardrobeImportFlow onGarmentApproved={addImportedItem} onModeledApproved={attachImportedModeledImage} requestedJob={requestedJob} onRequestedJobConsumed={consumeRequestedJob} />
+      {selectedItem && <ItemViewer key={selectedItem.id} item={selectedItem} onClose={() => setSelectedId(null)} onPhotoChange={updatePhoto} onSave={saveItem} onDelete={deleteItem} onCreateModeled={createModeledLooks} />}
+      <WardrobeImportFlow onGarmentApproved={addImportedItem} onModeledApproved={attachImportedModeledImage} requestedJob={requestedJob} onRequestedJobConsumed={consumeRequestedJob} removedJobId={removedJobId} />
     </div>
   );
 }

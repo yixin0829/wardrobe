@@ -64,27 +64,39 @@ export function createPhotoFeedbackApi({ root, dataDir, env = {}, now = Date.now
     if (!bytes || !existsSync(path.join(store.assets, `${imageDigest(bytes)}.png`))) return;
     await rm(file, { force: true });
   }
-  // Point the wardrobe record at the active version, so library.json and
-  // outfits.json readers see the same photo as the history. Callers hold both locks.
-  async function activate(entry, version) {
-    entry.activeVersionId = version.id;
-    entry.sourceSignature = `${version.image}:${version.sha256}`;
+  // Keep the wardrobe lock until both files are durable. An interrupted cleanup
+  // can cost a duplicate file, but must never turn a saved photo into a failure.
+  async function publish(operation) {
+    const replaced = await store.transaction(operation);
+    if (!replaced) return;
+    try { await removeReplacedCopy(replaced.library, replaced.itemId, replaced.image); }
+    catch (failure) { console.warn("Previous photo copy retained:", failure.code || failure.name); }
+  }
+  async function activate(entry, version, checkpoint, intent) {
+    if (!version) throw error("The requested photo is no longer available", 409);
+    let file, records, replaced;
     if (entry.kind === "item") {
-      const library = await readJson("library.json", []);
-      const item = library.find((piece) => piece.id === entry.targetId);
-      if (!item) return;
-      const replaced = getModeledImages(item).find((image) => image.mode === entry.mode)?.image;
-      item.modeledImages = getModeledImages(item).map((image) => image.mode === entry.mode ? { ...image, image: version.image } : image);
+      file = "library.json";
+      records = await readJson(file, []);
+      const item = records.find((piece) => piece.id === entry.targetId);
+      const previous = item && getModeledImages(item).find((image) => image.mode === entry.mode);
+      if (!previous) throw error("The selected photo is no longer available", 409);
+      replaced = { library: records, itemId: entry.targetId, image: previous.image };
+      item.modeledImages = getModeledImages(item).map((image) => image.mode === entry.mode
+        ? { ...image, image: version.image, versionId: version.id } : image);
       item.modeledImage = item.modeledImages[0].image;
-      await atomicJson(path.join(dataDir, "library.json"), library);
-      await removeReplacedCopy(library, entry.targetId, replaced);
     } else {
-      const collection = await readJson("outfits.json", { outfits: [] });
-      const outfit = (collection.outfits || []).find((look) => look.id === entry.targetId);
-      if (!outfit) return;
+      file = "outfits.json";
+      records = await readJson(file, { outfits: [] });
+      const outfit = (records.outfits || []).find((look) => look.id === entry.targetId);
+      if (!outfit) throw error("Outfit not found", 404);
       outfit.image = version.image;
-      await atomicJson(path.join(dataDir, "outfits.json"), collection);
     }
+    entry.pendingActivation = { ...intent, fromVersionId: entry.activeVersionId, versionId: version.id };
+    await checkpoint();
+    await atomicJson(path.join(dataDir, file), records);
+    store.resolveActivation(entry, `${version.image}:${version.sha256}`);
+    return replaced;
   }
   async function context(kind, targetId, mode = "default", requireGarments = false) {
     if (!MODES.has(mode) || (kind === "outfit" && mode !== "default")) throw error("Invalid photo mode");
@@ -92,7 +104,15 @@ export function createPhotoFeedbackApi({ root, dataDir, env = {}, now = Date.now
     if (kind === "item") {
       const item = library.find((piece) => piece.id === targetId);
       if (!item) throw error("Wardrobe item not found", 404);
-      return { kind, targetId, mode, name: item.name, item, sources: getModeledImages(item), garments: [{ ...item, role: "featured", mode }], signature: JSON.stringify({ image: item.image, part: item.part, canLayer: item.canLayer }) };
+      const sources = getModeledImages(item);
+      // A CLI import can replace this mode before the history sees the new
+      // catalog URL. A change to another mode should not invalidate this job.
+      const photo = sources.find((source) => source.mode === mode);
+      const signature = JSON.stringify({
+        image: item.image, part: item.part, canLayer: item.canLayer,
+        photoId: photo?.id, photoVersion: photo?.versionId, photoImage: photo?.image,
+      });
+      return { kind, targetId, mode, name: item.name, item, sources, garments: [{ ...item, role: "featured", mode }], signature };
     }
     const collection = await readJson("outfits.json", { outfits: [] });
     const outfit = (collection.outfits || []).find((look) => look.id === targetId);
@@ -116,8 +136,9 @@ export function createPhotoFeedbackApi({ root, dataDir, env = {}, now = Date.now
     });
     return { kind: "outfit", targetId: outfit.id, mode: "default", name: outfit.name, outfit, garments, sources: [{ mode: "default", image: outfit.image }], signature: JSON.stringify({ image: outfit.image, garments: garments.map((piece) => [piece.id, piece.image, piece.role, piece.mode]) }) };
   }
-  async function ensure(kind, targetId) {
-    const current = await context(kind, targetId);
+  // Called under the wardrobe lock. Keep the full recipe even after a deletion.
+  async function ensure(kind, targetId, mode = "default", requireGarments = false) {
+    const current = await context(kind, targetId, mode, requireGarments);
     const recipe = current.outfit ? { garmentIds: current.outfit.garmentIds, garmentModes: current.outfit.garmentModes } : garmentContext(current.garments);
     for (const image of current.sources) {
       await captureCurrentPhoto({ dataDir, kind, targetId, mode: image.mode, image: image.image, now, context: { name: current.name, ...recipe } });
@@ -169,12 +190,10 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
     };
   }
   async function regenerate(current, input) {
-    const { kind, targetId } = current;
-    const mode = input.mode || "default";
+    const { kind, targetId, mode } = current;
     if (typeof input.direction !== "undefined" && (typeof input.direction !== "string" || input.direction.length > 2000)) throw error("Direction must be at most 2000 characters");
     const direction = (input.direction || "").trim();
-    const selected = await context(kind, targetId, mode, true);
-    if (mode === "layer" && selected.item?.canLayer !== true) throw error("Save layer suitability before regenerating a layered look", 409);
+    if (mode === "layer" && current.item?.canLayer !== true) throw error("Save layer suitability before regenerating a layered look", 409);
     const jobId = randomUUID();
     await store.transaction((history) => {
       if (kind === "outfit" && history.shuffle?.status === "generating") throw error("Wait for Shuffle to finish before regenerating an outfit.", 409);
@@ -185,7 +204,7 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
       entry.job = { id: jobId, status: "generating", startedAt: store.time(), baseVersionId: entry.activeVersionId, direction, pid: process.pid, hostname: hostname(), error: null };
       store.event(entry, "regenerate", { versionId: entry.activeVersionId, fromVersionId: entry.activeVersionId, direction, jobId });
     });
-    void runGeneration(selected, jobId, direction, input.expectedVersionId).catch((failure) => console.error("Photo history could not be saved:", failure.message));
+    void runGeneration(current, jobId, direction, input.expectedVersionId).catch((failure) => console.error("Photo history could not be saved:", failure.message));
   }
   async function renderPhoto(current, direction) {
     const pack = await generationPackage(current, direction);
@@ -204,26 +223,25 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
         let unchanged = false;
         try { unchanged = (await context(current.kind, current.targetId, current.mode, true)).signature === current.signature; }
         catch (failure) { if (![404, 409].includes(failure.status)) throw failure; }
-        await store.transaction(async (history) => {
+        await publish(async (history, checkpoint) => {
           const entry = store.target(history, current.kind, current.targetId, current.mode);
-          const stillCurrent = entry.activeVersionId === baseVersionId;
+          const ownsJob = entry.job?.id === jobId && entry.job.status === "generating";
+          const stillCurrent = ownsJob && entry.activeVersionId === baseVersionId;
           const version = await store.archive(entry, bytes, { source: "regeneration", status: !valid ? "invalid" : unchanged && stillCurrent ? "accepted" : "rejected", prompt: pack.prompt, context: pack.context });
           store.event(entry, "generation-complete", { jobId, fromVersionId: baseVersionId, toVersionId: version.id, versionId: version.id });
-          if (entry.job?.id !== jobId) return;
+          if (!ownsJob) return;
           if (!valid || !unchanged || !stillCurrent) {
             entry.job = { ...entry.job, status: "failed", error: valid ? "The wardrobe changed during generation. The returned image was saved in history." : "The returned image has the wrong shape. Your previous photo is unchanged." };
             return;
           }
-          const previousVersionId = entry.activeVersionId;
-          await activate(entry, version);
-          entry.undo = { previousVersionId, newVersionId: version.id, expiresAt: new Date(now() + UNDO_MS).toISOString() };
-          entry.job = { ...entry.job, status: "complete", completedAt: store.time(), error: null };
+          return activate(entry, version, checkpoint, { action: "regenerate", jobId, expiresAt: new Date(now() + UNDO_MS).toISOString() });
         });
       });
     } catch (failure) {
       await store.transaction((history) => {
         const entry = store.target(history, current.kind, current.targetId, current.mode);
-        if (entry.job?.id === jobId) entry.job = { ...entry.job, status: "failed", error: failure.code === "ENOENT" ? "A required model or garment reference is missing" : failure.message };
+        if (entry.job?.id !== jobId || entry.job.status !== "generating" || entry.pendingActivation) return;
+        entry.job = { ...entry.job, status: "failed", error: failure.code === "ENOENT" ? "A required model or garment reference is missing" : failure.message };
       });
     }
   }
@@ -240,13 +258,10 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
     });
   }
   async function undo(kind, targetId, input) {
-    await store.transaction(async (history) => {
+    await publish(async (history, checkpoint) => {
       const entry = store.target(history, kind, targetId, input.mode || "default", false);
       if (!entry?.undo || entry.undo.expiresAt <= store.time() || entry.activeVersionId !== input.expectedVersionId || entry.activeVersionId !== entry.undo.newVersionId || entry.job?.status === "generating") throw error("Undo is no longer available", 409);
-      const fromVersionId = entry.activeVersionId;
-      await activate(entry, entry.versions.find((version) => version.id === entry.undo.previousVersionId));
-      entry.undo = null;
-      store.event(entry, "undo", { versionId: fromVersionId, fromVersionId, toVersionId: entry.activeVersionId });
+      return activate(entry, entry.versions.find((version) => version.id === entry.undo.previousVersionId), checkpoint, { action: "undo" });
     });
   }
   async function listOutfits() {
@@ -272,7 +287,7 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
         for (const outfit of candidates) {
           if (dislikedOnly && ratings.get(outfit.id) !== "down") continue;
           const entry = store.target(history, "outfit", outfit.id, "default");
-          if (entry.job?.status === "generating") throw error("Wait for the outfit photo to finish regenerating.", 409);
+          if (entry.job?.status === "generating" && !entry.pendingActivation) throw error("Wait for the outfit photo to finish regenerating.", 409);
           const { name, garmentIds, garmentModes, occasion } = outfit;
           const version = await store.preservePhoto(entry, outfit.image, { name, garmentIds, garmentModes, occasion })
             .catch(() => { throw error("Could not save the outfit photo in history. The outfit is still in your gallery.", 409); });
@@ -336,7 +351,7 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
         if ((!action && req.method === "GET") || (action && req.method === "POST")) {
           const input = action ? await body(req, BODY_LIMIT) : {};
           const response = await withWardrobeLock(async () => {
-            const current = await ensure(kind, targetId);
+            const current = await ensure(kind, targetId, input.mode || "default", action === "regenerate");
             if (action === "regenerate") await regenerate(current, input);
             else if (action === "feedback") await feedback(kind, targetId, input);
             else if (action === "undo") await undo(kind, targetId, input);
