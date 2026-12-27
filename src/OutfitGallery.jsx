@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Archive, Shuffle, ThumbsDown, ThumbsUp, X } from "@phosphor-icons/react";
+import { Archive, Shuffle, ThumbsDown, ThumbsUp, Warning, X } from "@phosphor-icons/react";
 import { OptimizedImage } from "./OptimizedImage.jsx";
 import { PhotoActions, usePhotoCollection } from "./PhotoActions.jsx";
 
 const OUTFITS_API = "/api/import/outfits";
+const PART_NAMES = { upperbody: "Top", wholebody_up: "Jacket", lowerbody: "Bottom", accessories_up: "Accessory", shoes: "Shoes" };
+
+function deletedItemCount(outfit) {
+  const count = outfit.deletedItems?.length;
+  return count ? `${count} deleted ${count === 1 ? "item" : "items"}` : "";
+}
+
 async function requestOutfits(path, options) {
   const response = await fetch(OUTFITS_API + path, { cache: "no-store", ...options });
   const result = await response.json().catch(() => null);
@@ -20,14 +27,40 @@ function postOutfits(path) {
   });
 }
 
-function OutfitViewer({ outfit, onClose, onPhotoChange, shuffling }) {
+function OutfitViewer({ outfit, onClose, onPhotoChange, onArchived, shuffling }) {
   const collection = usePhotoCollection("outfit", outfit.id);
   const photo = collection.photos.find((entry) => entry.mode === "default") || collection.photos[0];
   const closeRef = useRef(null);
   const [loadedImage, setLoadedImage] = useState(null);
   const image = photo?.image || outfit.image;
+  const deleted = deletedItemCount(outfit);
+  const archivePending = useRef(false);
+  const [archiving, setArchiving] = useState(false);
+  const [archiveError, setArchiveError] = useState("");
+  const canArchive = deleted && !shuffling && !collection.loading && !collection.pending && !photo?.generating && !archiving;
+  const close = useCallback(() => { if (!archivePending.current) onClose(); }, [onClose]);
+  const archiveOutfit = async () => {
+    if (!canArchive || archivePending.current) return;
+    archivePending.current = true;
+    setArchiving(true);
+    setArchiveError("");
+    try {
+      onArchived(await postOutfits(`/${encodeURIComponent(outfit.id)}/archive`));
+    } catch (failure) {
+      // A dropped response or another tab can leave this outfit already archived.
+      if (!failure.status || failure.status === 404) {
+        const latest = await requestOutfits("").catch(() => null);
+        if (latest && !latest.some((look) => look.id === outfit.id)) return onArchived(latest);
+      }
+      setArchiveError(failure.message);
+    } finally {
+      archivePending.current = false;
+      setArchiving(false);
+    }
+  };
+
   useEffect(() => {
-    const onKeyDown = (event) => { if (event.key === "Escape" && !document.querySelector(".photo-dialog[open]")) onClose(); };
+    const onKeyDown = (event) => { if (event.key === "Escape" && !document.querySelector(".photo-dialog[open]")) close(); };
     document.addEventListener("keydown", onKeyDown);
     document.body.classList.add("viewer-open");
     closeRef.current?.focus({ preventScroll: true });
@@ -35,24 +68,49 @@ function OutfitViewer({ outfit, onClose, onPhotoChange, shuffling }) {
       document.removeEventListener("keydown", onKeyDown);
       document.body.classList.remove("viewer-open");
     };
-  }, [onClose]);
+  }, [close]);
   useEffect(() => {
     if (photo?.image) onPhotoChange(outfit.id, photo.image, photo.feedback?.rating ?? null);
   }, [outfit.id, photo?.image, photo?.feedback?.rating, onPhotoChange]);
 
   return (
-    <div className="viewer-overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="viewer-overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
       <div className="viewer-entry">
         <aside className="viewer outfit-viewer" role="dialog" aria-modal="true" aria-label={`Outfit: ${outfit.name || "Styled outfit"}`}>
-          <button type="button" className="viewer-icon-close" aria-label="Close outfit viewer" onClick={onClose} ref={closeRef}><X size={24} weight="light" aria-hidden="true" /></button>
+          <button type="button" className="viewer-icon-close" aria-label="Close outfit viewer" onClick={close} disabled={archiving} ref={closeRef}><X size={24} weight="light" aria-hidden="true" /></button>
           <OptimizedImage className="outfit-viewer__image" src={image} alt={outfit.name || "Styled outfit"} sizes="(max-width: 860px) 100vw, 520px" breakpoints={[320, 480, 640, 800, 1040]} priority onLoad={() => setLoadedImage(image)} />
           <div className="outfit-viewer__details">
             <PhotoActions
               title={outfit.name || "Styled outfit"} collection={collection} photo={photo}
-              disabled={shuffling || photo?.image !== loadedImage}
-              disabledReason={shuffling ? "Wait for Shuffle to finish." : photo && photo.image !== loadedImage ? "Loading photo…" : ""}
+              disabled={shuffling || archiving || photo?.image !== loadedImage}
+              disabledReason={shuffling ? "Wait for Shuffle to finish." : archiving ? "Archiving outfit…" : photo && photo.image !== loadedImage ? "Loading photo…" : ""}
+              regenerateDisabledReason={deleted ? "Regeneration requires every item in this outfit." : ""}
             />
             {shuffling && <p className="outfit-viewer__reason" role="status">You can rate outfits again when Shuffle finishes.</p>}
+            {deleted && <section className="outfit-deleted">
+              <h3><Warning size={17} weight="fill" aria-hidden="true" />{deleted}</h3>
+              <ul>
+                {outfit.deletedItems.map((item) => {
+                  const category = PART_NAMES[item.part] || (item.role === "outer" ? "Outer layer" : item.role);
+                  const details = [item.name ? category : item.id, ...(item.tags || [])].filter(Boolean).join(" · ");
+                  return <li key={item.id}>
+                    {item.image && <OptimizedImage src={item.image} alt="" sizes="48px" breakpoints={[48, 96]} />}
+                    <div>
+                      <strong>{item.name || category || "Unknown item"}</strong>
+                      {details && <p>{details}</p>}
+                    </div>
+                    {[item.color, item.secondaryColor].filter(Boolean).map((color, index) =>
+                      <span key={index} className="outfit-deleted__swatch" role="img" aria-label={color} title={color} style={{ backgroundColor: color }} />
+                    )}
+                  </li>;
+                })}
+              </ul>
+              <p>{outfit.rating === "up" ? "You liked this outfit, so Shuffle will keep it." : "You can leave this outfit as is. Like it to keep it when you shuffle."}</p>
+              <button className="secondary-button" type="button" disabled={!canArchive} onClick={archiveOutfit}>
+                <Archive size={16} aria-hidden="true" />{archiving ? "Archiving…" : "Archive outfit"}
+              </button>
+              {archiveError && <p className="save-error" role="alert">{archiveError}</p>}
+            </section>}
             {outfit.reason && <p className="outfit-viewer__reason">{outfit.reason}</p>}
             {!!outfit.occasion?.length && <p className="outfit-viewer__occasion">{Array.isArray(outfit.occasion) ? outfit.occasion.join(" · ") : outfit.occasion}</p>}
           </div>
@@ -200,16 +258,18 @@ export function OutfitGallery() {
       </div>
       {!!outfits.length && <section className="outfit-grid" aria-label="Outfits">
         {outfits.map((outfit) => {
+          const deleted = deletedItemCount(outfit);
           const name = outfit.name || "Styled outfit";
           const rating = outfit.rating === "up" ? "liked" : outfit.rating === "down" ? "disliked" : "";
-          const label = [`View outfit ${name}`, rating].filter(Boolean).join(", ");
+          const label = [`View outfit ${name}`, rating, deleted].filter(Boolean).join(", ");
           return <button className="outfit-tile" key={outfit.id} type="button" disabled={!!archive?.pending} aria-label={label} onClick={(event) => { openedFrom.current = event.currentTarget; setArchive(null); setSelectedId(outfit.id); }}>
             <OptimizedImage src={outfit.image} alt="" sizes="(max-width: 520px) calc(50vw - 24px), (max-width: 860px) 30vw, 300px" breakpoints={[180, 240, 320, 480, 640]} />
+            {deleted && <span className="outfit-tile__warning" title={deleted} aria-hidden="true"><Warning size={18} weight="fill" /></span>}
             <span>{name}{outfit.rating === "up" && <ThumbsUp size={14} weight="fill" aria-hidden="true" />}{outfit.rating === "down" && <ThumbsDown size={14} weight="fill" aria-hidden="true" />}</span>
           </button>;
         })}
       </section>}
-      {selected && <OutfitViewer key={selected.id} outfit={selected} onClose={closeViewer} onPhotoChange={updatePhoto} shuffling={shuffling} />}
+      {selected && <OutfitViewer key={selected.id} outfit={selected} onClose={closeViewer} onPhotoChange={updatePhoto} onArchived={setOutfits} shuffling={shuffling} />}
     </>
   );
 }

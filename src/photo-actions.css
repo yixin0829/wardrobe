@@ -46,10 +46,12 @@
 .outfit-actions button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .primary-button.outfit-shuffle:disabled { background: var(--muted); border-color: var(--muted); cursor: default; }
 .outfit-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 30px 26px; padding: 30px 56px 70px; }
-.outfit-tile { min-width: 0; display: flex; flex-direction: column; gap: 12px; align-items: stretch; border: 0; padding: 0; background: transparent; text-align: left; color: var(--ink); cursor: zoom-in; }
+.outfit-tile { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 12px; align-items: stretch; border: 0; padding: 0; background: transparent; text-align: left; color: var(--ink); cursor: zoom-in; }
 .outfit-tile img { width: 100%; aspect-ratio: 1; object-fit: cover; -webkit-user-drag: none; }
 .outfit-tile span { display: flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 500; line-height: 1.4; overflow-wrap: anywhere; }
 .outfit-tile span svg { flex: none; color: var(--accent); }
+.outfit-tile__warning { position: absolute; top: 8px; right: 8px; padding: 4px; border-radius: 50%; background: #fff8e6; box-shadow: 0 1px 4px rgba(25, 24, 22, .18); }
+.outfit-tile .outfit-tile__warning svg, .outfit-deleted h3 svg { color: #975508; }
 .outfit-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 5px; }
 .outfit-collection-error { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; color: var(--accent); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .outfit-collection-error p { margin: 0; }
@@ -61,6 +63,18 @@
 .outfit-viewer .photo-actions { margin-bottom: 12px; }
 .outfit-viewer__reason { margin: 0 0 12px; color: var(--muted); font-size: 13px; line-height: 1.6; }
 .outfit-viewer__occasion { margin: 0 0 20px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.outfit-deleted { margin: 18px 0; padding: 16px 0; border-block: 1px solid var(--line); color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.outfit-deleted h3 { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--ink); font-size: 14px; font-weight: 560; }
+.outfit-deleted ul { display: grid; gap: 12px; margin: 14px 0; padding: 0; list-style: none; }
+.outfit-deleted li { display: flex; align-items: center; gap: 7px; }
+.outfit-deleted li img { flex: none; width: 48px; height: 56px; margin-right: 5px; object-fit: contain; }
+.outfit-deleted li div { min-width: 0; flex: 1; }
+.outfit-deleted strong { color: var(--ink); font-size: 13px; font-weight: 550; }
+.outfit-deleted p:not(.save-error) { margin: 0; }
+.outfit-deleted__swatch { flex: none; width: 16px; height: 16px; border: 1px solid rgba(25, 25, 25, .15); }
+.outfit-deleted button { min-height: 44px; margin-top: 12px; }
+.outfit-deleted button:disabled { opacity: .5; cursor: default; }
+.outfit-deleted button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 @media (hover: hover) and (pointer: fine) {
   .photo-actions__tools button:not(:disabled):hover { color: var(--ink); background: rgba(223, 216, 204, .45); }
   .photo-actions__undo button:not(:disabled):hover { text-decoration: underline; text-underline-offset: 3px; }

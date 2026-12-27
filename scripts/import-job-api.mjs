@@ -4,9 +4,9 @@ import path from "node:path";
 import sharp from "sharp";
 import { getExpectedModeledModes, getModeledImages, normalizeLayering, normalizeWardrobeItem } from "../src/wardrobe-model.js";
 import { body, json } from "./http-json.mjs";
-import { atomicJson, withLibraryLock } from "./library-store.mjs";
+import { atomicJson, readJson, withLibraryLock } from "./library-store.mjs";
 import { createPhotoFeedbackApi } from "./photo-feedback-api.mjs";
-import { archiveGeneratedPhoto, imageDigest, resolvePhotoFile } from "./photo-history.mjs";
+import { archiveGeneratedPhoto, createPhotoHistoryStore, imageDigest, resolvePhotoFile } from "./photo-history.mjs";
 import { resolveWardrobeDataDir } from "./wardrobe-paths.mjs";
 
 const API_ROOT = "/api/import/jobs";
@@ -742,15 +742,27 @@ export function wardrobeImportApi(options = {}) {
           const records = await loadImported();
           const record = records.find((item) => item.id === id);
           if (!record) throw Object.assign(new Error("Imported wardrobe item not found"), { status: 404 });
-          await photoApi.captureItem(id);
+          const remaining = records.filter((item) => item.id !== id);
+          const { outfits = [] } = await readJson(path.join(dataDirectory, "outfits.json"), {});
+          const attachments = (item) => [item.image, item.thumbnail, ...getModeledImages(item).map((photo) => photo.image)];
+          const assetName = (url) => url?.split("?")[0].toLowerCase();
+          const shared = new Set([...remaining.flatMap(attachments), ...outfits.map((look) => look.image)].map(assetName));
+          const owned = attachments(record).filter((url) => url?.startsWith(`${LIBRARY_ASSET_ROOT}/${id}-`) && !shared.has(assetName(url)));
+          try {
+            await createPhotoHistoryStore(dataDirectory).archiveItem(record);
+          } catch (cause) {
+            throw Object.assign(new Error("Could not archive all images. The item is still in your wardrobe.", { cause }), { status: 409 });
+          }
           // The handler holds this item's job lock before entering the library
           // transaction, so a pending approval cannot recreate the deleted item.
           const pendingJobId = record.importJobId || id.slice("import-".length);
           if (/^[a-f0-9-]{36}$/i.test(pendingJobId)) await rm(path.join(jobsDir, pendingJobId), { recursive: true, force: true });
-          await atomicJson(importedFile, records.filter((item) => item.id !== id));
-          const urls = [record.image, record.thumbnail, ...getModeledImages(record).map((image) => image.image)];
-          const names = new Set(urls.filter((url) => typeof url === "string" && url.startsWith(`${LIBRARY_ASSET_ROOT}/${id}-`)).map((url) => path.basename(new URL(url, "http://localhost").pathname)));
-          await Promise.all([...names].map((name) => rm(path.join(libraryAssetDir, name), { force: true })));
+          await atomicJson(importedFile, remaining);
+          // After publication a cleanup failure only leaves an extra local copy.
+          for (const url of new Set(owned)) {
+            try { await rm(resolvePhotoFile(dataDirectory, url), { force: true }); }
+            catch (failure) { console.warn("Archived item copy retained:", failure.code || failure.name); }
+          }
         });
         return json(res, 200, { deleted: true, id });
       }

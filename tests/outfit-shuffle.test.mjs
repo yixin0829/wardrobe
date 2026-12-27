@@ -209,6 +209,28 @@ test("an empty gallery can start without feedback and the planner only sees piec
   assert.ok(fresh.every((look) => look.rating === null));
 });
 
+test("Shuffle keeps liked incomplete outfits, but never restores an archived favorite", async (t) => {
+  const gate = Promise.withResolvers();
+  const f = await fixture(t, { beforeEdit: () => gate.promise });
+  await f.rate("favorite", "up");
+  await f.rate("unrated", "up");
+  await atomicJson(f.library, (await readJson(f.library)).filter((piece) => piece.id !== "bottom-0"));
+  await f.request(gallery + "/favorite/archive", {});
+  await f.request(shuffle, {}, 202);
+  try {
+    const failure = await f.request(gallery + "/unrated/archive", {}, 409);
+    assert.match(failure.error, /Shuffle/);
+  } finally { gate.resolve(); }
+  await f.finish();
+  await f.reload();
+  const looks = await f.request(gallery);
+  assert.equal(looks.length, 7);
+  assert.ok(!looks.some((look) => look.id === "favorite"));
+  const incomplete = looks.filter((look) => look.deletedItems.length);
+  assert.deepEqual(incomplete.map((look) => look.id), ["unrated"]);
+  assert.deepEqual(incomplete[0].deletedItems, [{ id: "bottom-0" }]);
+});
+
 test("too few usable pieces leaves the gallery in place without any provider calls", async (t) => {
   const f = await fixture(t);
   await atomicJson(f.library, (await readJson(f.library)).filter((piece) => piece.part !== "lowerbody"));

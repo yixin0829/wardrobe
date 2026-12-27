@@ -5,7 +5,7 @@ import { transformWithEsbuild } from "vite";
 import { createHookHarness, findElement as find } from "./helpers/react-harness.mjs";
 
 const file = new URL("../src/OutfitGallery.jsx", import.meta.url);
-const { code } = await transformWithEsbuild(await readFile(file, "utf8"), file.pathname, {
+const { code } = await transformWithEsbuild(`${await readFile(file, "utf8")}\nexport { OutfitViewer };`, file.pathname, {
   loader: "jsx", jsx: "transform", jsxFactory: "React.createElement", format: "cjs",
 });
 const api = "/api/import/outfits";
@@ -46,8 +46,94 @@ async function gallery(t, replies) {
     timers.delete(fn);
     return fn();
   }
-  return { render, requests, timers, poll };
+  function details(collection = { photos: [] }) {
+    const pane = createHookHarness(code, {
+      fetch,
+      globals: { document: { addEventListener() {}, removeEventListener() {}, body: { classList: { add() {}, remove() {} } } } },
+      modules: { "./PhotoActions.jsx": { usePhotoCollection: () => collection, PhotoActions: () => null } },
+    });
+    t.after(() => pane.close());
+    return () => pane.render(pane.OutfitViewer, viewer(render()).props);
+  }
+  return { render, requests, timers, poll, details };
 }
+
+const shirt = { id: "shirt", name: "Navy shirt", part: "upperbody", tags: ["cotton"], color: "#123456", image: "/api/import/photo-history/shirt.png" };
+const affected = { ...existing[0], deletedItems: [shirt, { id: "legacy-shoes" }] };
+const warning = (tree) => find(tree, (node) => node.props.className === "outfit-tile__warning");
+const archive = (tree) => find(tree, (node) => node.type === "button" && node.props.className === "secondary-button");
+const controls = (tree) => find(tree, (node) => node.type.name === "PhotoActions").props;
+
+test("only affected outfits warn, and closing the details keeps the photo, rating and deleted items", async (t) => {
+  const { render, requests, details } = await gallery(t, [response(idle), response([affected, existing[1]])]);
+  const liked = tile(render(), "Wool, liked, 2 deleted items");
+  assert.equal(warning(liked).props.title, "2 deleted items");
+  const other = tile(render(), "Linen");
+  assert.equal(warning(other), null);
+  liked.props.onClick({ currentTarget: { focus() {} } });
+  const pane = details({ photos: [{ image: "a.png", feedback: { rating: "up" } }] });
+  find(pane(), (node) => node.props.className === "outfit-viewer__image").props.onLoad();
+  const tree = pane();
+  assert.ok(find(tree, (node) => node.props.src === shirt.image));
+  for (const text of [shirt.name, "Top · cotton", "legacy-shoes"]) assert.ok(find(tree, (node) => node.props.children === text));
+  assert.equal(controls(tree).disabled, false);
+  assert.match(controls(tree).regenerateDisabledReason, /every item/);
+  find(tree, (node) => node.props["aria-label"] === "Close outfit viewer").props.onClick();
+  assert.equal(viewer(render()), null);
+  assert.ok(tile(render(), "Wool, liked, 2 deleted items"));
+  other.props.onClick({ currentTarget: {} });
+  const otherPane = details();
+  const unaffected = otherPane();
+  assert.equal(archive(unaffected), null);
+  assert.equal(controls(unaffected).regenerateDisabledReason, "");
+  assert.ok(requests.every(([, method]) => method === "GET"));
+});
+
+test("archive submits once, retains details on failure and replaces the gallery after retry", async (t) => {
+  const pending = Promise.withResolvers();
+  const looks = [{ ...existing[1], deletedItems: [shirt] }, existing[0]];
+  const { render, requests, details } = await gallery(t, [
+    response(idle), response(looks), pending.promise, response([existing[0]]),
+  ]);
+  tile(render(), "Linen, 1 deleted item").props.onClick({ currentTarget: {} });
+  const collection = { photos: [], pending: true };
+  const pane = details(collection);
+  assert.equal(archive(pane()).props.disabled, true);
+  collection.pending = false;
+  const submit = archive(pane()).props.onClick;
+  const first = submit();
+  await submit();
+  assert.deepEqual(requests.slice(2), [[api + "/b/archive", "POST", "{}"]]);
+  assert.equal(archive(pane()).props.disabled, true);
+  pending.resolve(response({ error: "Wait for Shuffle." }, 409));
+  await first;
+  assert.equal(alert(pane()).props.children, "Wait for Shuffle.");
+  assert.equal(archive(pane()).props.disabled, false);
+  await archive(pane()).props.onClick();
+  assert.equal(viewer(render()), null);
+  assert.equal(tile(render(), "Linen, 1 deleted item"), null);
+  assert.ok(tile(render(), "Wool, liked"));
+  assert.equal(shuffle(render()).disabled, false);
+});
+
+test("Shuffle blocks archiving affected outfits", async (t) => {
+  const { render, details } = await gallery(t, [response(generating), response([affected])]);
+  tile(render(), "Wool, liked, 2 deleted items").props.onClick({ currentTarget: {} });
+  const pane = details();
+  assert.equal(archive(pane()).props.disabled, true);
+});
+
+test("a lost archive response refreshes the gallery without submitting twice", async (t) => {
+  const { render, requests, details } = await gallery(t, [
+    response(idle), response([affected]), { ok: true, status: 200, json: async () => { throw new Error("Lost response"); } }, response([]),
+  ]);
+  tile(render(), "Wool, liked, 2 deleted items").props.onClick({ currentTarget: {} });
+  const pane = details();
+  await archive(pane()).props.onClick();
+  assert.equal(viewer(render()), null);
+  assert.equal(tile(render(), "Wool, liked, 2 deleted items"), null);
+  assert.deepEqual(requests.slice(2), [[api + "/a/archive", "POST", "{}"], [api, "GET", undefined]]);
+});
 
 test("Shuffle submits once, keeps the existing looks visible and reloads only after the batch finishes", async (t) => {
   const pending = Promise.withResolvers();

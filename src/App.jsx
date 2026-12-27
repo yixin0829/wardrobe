@@ -354,6 +354,7 @@ function ItemViewer({ item, onClose, onPhotoChange, onSave, onDelete, onCreateMo
   const [palette, setPalette] = useState(item.palette || []);
   const [draft, setDraft] = useState(() => itemDraft(item));
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [creatingModeled, setCreatingModeled] = useState(false);
   const [modeledError, setModeledError] = useState("");
@@ -375,7 +376,7 @@ function ItemViewer({ item, onClose, onPhotoChange, onSave, onDelete, onCreateMo
   const activePhoto = photoCollection.photos.find((photo) => photo.mode === activePhotoMode);
   const hasModeledImage = modeledImages.length > 0;
   const canCreateModeledLooks = expectedModes.some((mode) => !savedModeledImages.some((image) => image.mode === mode));
-  const pending = saving || creatingModeled;
+  const pending = saving || deleting || creatingModeled;
   const pieceRotation = useMemo(() => {
     const hash = [...item.id].reduce((total, character) => total + character.charCodeAt(0), 0);
     return `${(hash % 9) - 4}deg`;
@@ -466,6 +467,15 @@ function ItemViewer({ item, onClose, onPhotoChange, onSave, onDelete, onCreateMo
     } catch (requestError) {
       setSaveError(requestError.message);
     } finally { setSaving(false); }
+  };
+
+  const deleteCurrentItem = async () => {
+    if (pending) return;
+    setDeleting(true);
+    setSaveError("");
+    try { await onDelete(item.id); }
+    catch (requestError) { setSaveError(requestError.message); }
+    finally { setDeleting(false); }
   };
 
   const createModeledLooks = async () => {
@@ -585,8 +595,8 @@ function ItemViewer({ item, onClose, onPhotoChange, onSave, onDelete, onCreateMo
         {modeledError && <p className="save-error" role="alert">{modeledError}</p>}
 
         <div className="viewer-actions">
-          <button className="delete-button" type="button" disabled={pending} onClick={() => onDelete(item.id)}>
-            <Trash size={15} weight="regular" aria-hidden="true" /> Delete
+          <button className="delete-button" type="button" disabled={pending} onClick={deleteCurrentItem}>
+            <Trash size={15} weight="regular" aria-hidden="true" /> {deleting ? "Deleting…" : "Delete"}
           </button>
           <span className="action-spacer" />
           <button className="secondary-button" type="button" disabled={pending} onClick={cancelEditing}>Cancel</button>
@@ -619,7 +629,9 @@ export function App() {
       .then((loadedItems) => {
         const edits = readEdits();
         const deleted = readDeletedItems();
-        const visibleItems = loadedItems.filter((item) => !deleted.has(item.id));
+        // Imported IDs can be reused by the CLI. Only local pieces need a
+        // deletion marker, since the server already excludes deleted items.
+        const visibleItems = loadedItems.filter((item) => item.id.startsWith("import-") || !deleted.has(item.id));
         setItems(visibleItems.map((item) => ({ ...item, ...(edits[item.id] || {}) })));
       })
       .catch((requestError) => setError(requestError.message))
@@ -659,18 +671,19 @@ export function App() {
 
   const deleteItem = async (id) => {
     if (id.startsWith("import-")) {
-      try {
-        const response = await fetch(`/api/import/wardrobe/${id}`, { method: "DELETE" });
-        if (!response.ok && response.status !== 404) throw new Error("Could not delete the imported item.");
-      } catch (requestError) {
-        setError(requestError.message);
-        return;
+      const response = await fetch(`/api/import/wardrobe/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}));
+        if (response.status !== 404 || failure.error !== "Imported wardrobe item not found") {
+          throw new Error(failure.error || "Could not delete the imported item.");
+        }
       }
+    } else {
+      persistDeletedItem(id);
     }
     setItems((current) => current.filter((item) => item.id !== id));
     removePersistedEdit(id);
-    persistDeletedItem(id);
-    setSelectedId(null);
+    setSelectedId((current) => current === id ? null : current);
   };
 
   const addImportedItem = useCallback((newItem) => {

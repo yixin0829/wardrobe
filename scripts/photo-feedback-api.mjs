@@ -14,12 +14,33 @@ const error = (message, status = 400) => Object.assign(new Error(message), { sta
 const garmentContext = (garments) => ({ garmentIds: garments.map((piece) => piece.id), garmentModes: garments.map((piece) => ({ garmentId: piece.id, role: piece.role, mode: piece.mode })) });
 const BODY_LIMIT = 16000;
 
-function galleryOutfits(outfits, history) {
+function missingGarments(outfit, activeIds) {
+  return [...new Set(outfit.garmentIds || [])].filter((id) => !activeIds.has(id));
+}
+
+function galleryOutfits(outfits, library, history) {
+  const activeIds = new Set(library.map((item) => item.id));
   const ratings = outfitRatings(history);
-  return outfits.filter((outfit) => outfit.image).map((outfit) => ({
-    ...outfit, rating: ratings.get(outfit.id) || null,
-    image: outfit.image.startsWith("outfit-images/") ? `/api/import/outfits/${path.basename(outfit.image)}` : outfit.image,
-  }));
+  // A deterministic reimport can reuse an ID. Prefer the latest snapshot,
+  // and only display it while the item is absent from the live catalog.
+  const archived = new Map((history.archivedItems || []).map((item) => [item.id, item]));
+  // Older deletions may have only a modeled photo's recorded name and category.
+  for (const entry of history.targets) {
+    if (entry.kind !== "item" || activeIds.has(entry.targetId) || archived.has(entry.targetId)) continue;
+    const context = entry.versions.find((version) => version.id === entry.activeVersionId)?.context;
+    if (context?.name) archived.set(entry.targetId, { name: context.name, part: context.part });
+  }
+  return outfits.filter((outfit) => outfit.image).map((outfit) => {
+    const deletedItems = missingGarments(outfit, activeIds).map((id) => {
+      const { role, mode } = outfit.garmentModes?.find((entry) => entry.garmentId === id) || {};
+      const { name, part, color, secondaryColor, tags, image } = archived.get(id) || {};
+      return { id, name, part, color, secondaryColor, tags, image, role, mode };
+    });
+    return {
+      ...outfit, deletedItems, rating: ratings.get(outfit.id) || null,
+      image: outfit.image.startsWith("outfit-images/") ? `/api/import/outfits/${path.basename(outfit.image)}` : outfit.image,
+    };
+  });
 }
 
 export function createPhotoFeedbackApi({ root, dataDir, env = {}, now = Date.now, buildItemPrompt, editImage }) {
@@ -36,6 +57,8 @@ export function createPhotoFeedbackApi({ root, dataDir, env = {}, now = Date.now
   async function removeReplacedCopy(library, itemId, image) {
     if (!image?.startsWith(`/api/import/library/${itemId}-`)) return;
     if (library.some((piece) => [piece.image, piece.thumbnail, ...getModeledImages(piece).map((entry) => entry.image)].includes(image))) return;
+    const collection = await readJson("outfits.json", { outfits: [] });
+    if (collection.outfits?.some((outfit) => outfit.image === image)) return;
     const file = resolvePhotoFile(dataDir, image);
     const bytes = await readFile(file).catch((failure) => { if (failure.code === "ENOENT") return null; throw failure; });
     if (!bytes || !existsSync(path.join(store.assets, `${imageDigest(bytes)}.png`))) return;
@@ -95,8 +118,9 @@ export function createPhotoFeedbackApi({ root, dataDir, env = {}, now = Date.now
   }
   async function ensure(kind, targetId) {
     const current = await context(kind, targetId);
+    const recipe = current.outfit ? { garmentIds: current.outfit.garmentIds, garmentModes: current.outfit.garmentModes } : garmentContext(current.garments);
     for (const image of current.sources) {
-      await captureCurrentPhoto({ dataDir, kind, targetId, mode: image.mode, image: image.image, now, context: { name: current.name, ...garmentContext(current.garments) } });
+      await captureCurrentPhoto({ dataDir, kind, targetId, mode: image.mode, image: image.image, now, context: { name: current.name, ...recipe } });
     }
     return current;
   }
@@ -227,25 +251,33 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
   }
   async function listOutfits() {
     const { outfits = [] } = await readJson("outfits.json", {});
-    return galleryOutfits(outfits, await store.read());
+    return galleryOutfits(outfits, await readJson("library.json", []), await store.read());
   }
-  async function archiveDislikedOutfits() {
+  async function archiveOutfits({ id, dislikedOnly = false }) {
     return withWardrobeLock(async () => {
       const collection = await readJson("outfits.json", { outfits: [] });
+      const library = await readJson("library.json", []);
+      const candidates = dislikedOnly ? collection.outfits : collection.outfits.filter((look) => look.id === id);
+      if (!dislikedOnly) {
+        if (!candidates.length) throw error("Outfit not found", 404);
+        if (!missingGarments(candidates[0], new Set(library.map((item) => item.id))).length) {
+          throw error("All pieces are back in your wardrobe. Refresh your outfits.", 409);
+        }
+      }
       // Preserve the entire selection in history before changing the gallery once.
       const archived = new Set();
       const saved = await store.transaction(async (history) => {
         if (history.shuffle?.status === "generating") throw error("Wait for Shuffle to finish before archiving.", 409);
-        const ratings = outfitRatings(history);
-        for (const outfit of collection.outfits) {
-          if (ratings.get(outfit.id) !== "down") continue;
+        const ratings = dislikedOnly && outfitRatings(history);
+        for (const outfit of candidates) {
+          if (dislikedOnly && ratings.get(outfit.id) !== "down") continue;
           const entry = store.target(history, "outfit", outfit.id, "default");
           if (entry.job?.status === "generating") throw error("Wait for the outfit photo to finish regenerating.", 409);
           const { name, garmentIds, garmentModes, occasion } = outfit;
           const version = await store.preservePhoto(entry, outfit.image, { name, garmentIds, garmentModes, occasion })
             .catch(() => { throw error("Could not save the outfit photo in history. The outfit is still in your gallery.", 409); });
           // A replaced image can resolve to a different version than the last indexed rating.
-          if (version.feedback?.rating !== "down") continue;
+          if (dislikedOnly && version.feedback?.rating !== "down") continue;
           store.event(entry, "archive", { versionId: version.id, outfit: { ...outfit, image: version.image } });
           archived.add(outfit.id);
         }
@@ -255,7 +287,7 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
         collection.outfits = collection.outfits.filter((look) => !archived.has(look.id));
         await atomicJson(path.join(dataDir, "outfits.json"), collection);
       }
-      return galleryOutfits(collection.outfits, saved);
+      return galleryOutfits(collection.outfits, library, saved);
     });
   }
   async function initialize() {
@@ -279,7 +311,8 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
     const oldAsset = url.pathname.match(/^\/api\/import\/outfits\/([\w-]+\.png)$/);
     const shuffleRoute = url.pathname === "/api/import/outfits/shuffle";
     const archiveDisliked = url.pathname === "/api/import/outfits/archive-disliked";
-    if (!match && !asset && !oldAsset && !shuffleRoute && !archiveDisliked && url.pathname !== "/api/import/outfits") return next();
+    const archiveRoute = url.pathname.match(/^\/api\/import\/outfits\/([\w-]+)\/archive$/);
+    if (!match && !asset && !oldAsset && !shuffleRoute && !archiveRoute && !archiveDisliked && url.pathname !== "/api/import/outfits") return next();
     try {
       if ((asset || oldAsset) && req.method === "GET") {
         const file = asset ? path.join(store.assets, asset[1]) : path.join(dataDir, "outfit-images", oldAsset[1]);
@@ -287,10 +320,10 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
         res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": asset ? "public, max-age=31536000, immutable" : "no-store" }); return res.end(bytes);
       }
       if (url.pathname === "/api/import/outfits" && req.method === "GET") return json(res, 200, await listOutfits());
-      if (archiveDisliked && req.method === "POST") {
+      if ((archiveRoute || archiveDisliked) && req.method === "POST") {
         if (!/^application\/json\b/i.test(req.headers?.["content-type"] || "")) throw error("Archiving requires a JSON request.", 415);
         await body(req, BODY_LIMIT);
-        return json(res, 200, await archiveDislikedOutfits());
+        return json(res, 200, await archiveOutfits(archiveDisliked ? { dislikedOnly: true } : { id: archiveRoute[1] }));
       }
       if (shuffleRoute && req.method === "GET") return json(res, 200, await shuffle.status());
       if (shuffleRoute && req.method === "POST") {
@@ -315,5 +348,5 @@ Square 1:1 composition, complete head-to-shoes framing with uncropped feet, rela
       return json(res, 405, { error: "Method not allowed" });
     } catch (failure) { return json(res, failure.code === "ENOENT" ? 404 : failure.status || 500, { error: failure.status || failure.code === "ENOENT" ? failure.message : "Could not update the photo. Try again." }); }
   }
-  return { handle, initialize, captureItem: (id) => ensure("item", id) };
+  return { handle, initialize };
 }

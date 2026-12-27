@@ -120,7 +120,7 @@ function PhotoDialog({ title, busy, onClose, children }) {
   );
 }
 
-export function PhotoActions({ title, collection, photo, disabled = false, disabledReason = "" }) {
+export function PhotoActions({ title, collection, photo, disabled = false, disabledReason = "", regenerateDisabledReason = "" }) {
   const [dialog, setDialog] = useState(null);
   const [rating, setRating] = useState("up");
   const [text, setText] = useState("");
@@ -171,7 +171,7 @@ export function PhotoActions({ title, collection, photo, disabled = false, disab
   };
   const submit = async (event) => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || (!isFeedback && regenerateDisabledReason)) return;
     const success = isFeedback
       ? await collection.act("feedback", { versionId, rating, comment: text.trim() })
       : await collection.act("regenerate", { mode, expectedVersionId: versionId, direction: text.trim() });
@@ -194,7 +194,7 @@ export function PhotoActions({ title, collection, photo, disabled = false, disab
           <button type="button" className={photo?.feedback?.rating === "up" ? "is-selected" : ""} disabled={!available || busy} onClick={() => giveFeedback("up")} aria-label="Like this photo" aria-pressed={photo?.feedback?.rating === "up"} title={disabledReason || "Like this photo"}><ThumbsUp size={15} weight={photo?.feedback?.rating === "up" ? "fill" : "regular"} aria-hidden="true" /></button>
           <button type="button" className={photo?.feedback?.rating === "down" ? "is-selected" : ""} disabled={!available || busy} onClick={() => giveFeedback("down")} aria-label="Dislike this photo" aria-pressed={photo?.feedback?.rating === "down"} title={disabledReason || "Dislike this photo"}><ThumbsDown size={15} weight={photo?.feedback?.rating === "down" ? "fill" : "regular"} aria-hidden="true" /></button>
           <span className="photo-actions__separator" aria-hidden="true" />
-          <button type="button" className={`photo-actions__regenerate${photo?.generating ? " is-generating" : ""}`} disabled={!available || busy} onClick={() => openDialog("regenerate")} aria-label={photo?.generating ? "Creating photo" : "Regenerate photo"} title={disabledReason || (photo?.generating ? "Creating photo…" : "Regenerate photo")}><ArrowClockwise size={15} aria-hidden="true" /></button>
+          <button type="button" className={`photo-actions__regenerate${photo?.generating ? " is-generating" : ""}`} disabled={!available || busy || !!regenerateDisabledReason} onClick={() => openDialog("regenerate")} aria-label={photo?.generating ? "Creating photo" : "Regenerate photo"} title={disabledReason || regenerateDisabledReason || (photo?.generating ? "Creating photo…" : "Regenerate photo")}><ArrowClockwise size={15} aria-hidden="true" /></button>
         </div>
       </div>
       {remaining > 0 && !photo?.generating && <div className="photo-actions__undo">

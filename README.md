@@ -50,6 +50,12 @@ Complete outfits use thoughtful menswear styling: fit, proportion, color, textur
 
 Modeled clothing previews and complete outfits support **Regenerate** and image-specific thumbs up/down with a comment. After a successful regeneration, **Undo** remains available for one minute, including after a page reload. Reverting restores the previous image without deleting the new version. Every generated version and its available prompt/context stay in `data/photo-history/`, alongside ratings, comments, regeneration and undo events.
 
+### Outfits with deleted pieces
+
+Deleting a piece archives its cutout, thumbnail and modeled photos locally. Outfits that used it keep their photos and feedback. A small warning triangle appears at the top right of each affected thumbnail in **Outfits**.
+
+Open a marked outfit to see the deleted pieces, including their images, colors and tags. Close the pane to leave the look in place, or choose **Archive outfit** to remove it from the gallery and preserve it in history. You can still rate an incomplete outfit. Give it a thumbs-up to keep it through **Shuffle**. Regeneration requires all the original pieces.
+
 ### Shuffle outfits
 
 In **Outfits**, save a thumbs-up on each look you want to keep. Choose **Shuffle** to add six new looks at the front of the gallery. The other looks leave the gallery only after all six photos are ready. Their photos and feedback stay in history. Once Shuffle starts, you can safely close the tab and come back to check progress.

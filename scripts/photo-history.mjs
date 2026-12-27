@@ -106,6 +106,28 @@ export function createPhotoHistoryStore(dataDir, now = Date.now) {
   async function preservePhoto(entry, image, context) {
     return capture(entry, await readSource(dataDir, image), context, true);
   }
+  // Hold the wardrobe lock before taking this single history snapshot. Job
+  // uploads and temporary review files still follow the import lifecycle.
+  async function archiveItem(item) {
+    return transaction(async (history) => {
+      const copy = async (url) => {
+        const bytes = await readFile(resolvePhotoFile(dataDir, url));
+        return (await saveAsset(bytes)).image;
+      };
+      const image = await copy(item.image);
+      const thumbnail = item.thumbnail && item.thumbnail !== item.image ? await copy(item.thumbnail) : image;
+      const modeledImages = [];
+      for (const source of getModeledImages(item)) {
+        const entry = target(history, "item", item.id, source.mode);
+        const context = { name: item.name, part: item.part, canLayer: item.canLayer };
+        const version = await preservePhoto(entry, source.image, context);
+        modeledImages.push({ ...source, image: version.image, versionId: version.id });
+      }
+      (history.archivedItems ??= []).push({
+        ...item, image, thumbnail, modeledImages, modeledImage: modeledImages[0]?.image || null, archivedAt: time(),
+      });
+    });
+  }
   function publicPhoto(entry) {
     const active = entry.versions.find((version) => version.id === entry.activeVersionId);
     if (!active) return null;
@@ -118,7 +140,7 @@ export function createPhotoHistoryStore(dataDir, now = Date.now) {
       versions: entry.versions.map((version) => ({ ...version })),
     };
   }
-  return { directory, file, assets, now, time, read, transaction, target, archive, capture, preservePhoto, event, publicPhoto };
+  return { directory, file, assets, now, time, read, transaction, target, archive, archiveItem, capture, preservePhoto, event, publicPhoto };
 }
 
 export async function captureCurrentPhoto({ dataDir, kind, targetId, mode = "default", image, context = {}, now = Date.now }) {

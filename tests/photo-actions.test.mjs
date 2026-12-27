@@ -127,6 +127,19 @@ test("busy or unavailable controls cannot clear or open a dialog", async () => {
   }
 });
 
+test("a missing garment blocks regeneration while keeping photo feedback available", async (t) => {
+  const h = harness();
+  t.after(() => h.close());
+  const props = { photo: photo(null), collection: { loading: false, pending: false }, regenerateDisabledReason: "A piece is missing." };
+  const tree = h.render(h.PhotoActions, props);
+  const regenerate = find(tree, (node) => node.props["aria-label"] === "Regenerate photo");
+  assert.equal(regenerate.props.disabled, true);
+  assert.equal(regenerate.props.title, props.regenerateDisabledReason);
+  for (const rating of ["up", "down"]) assert.equal(thumb(tree, rating).props.disabled, false);
+  await thumb(tree, "up").props.onClick();
+  assert.ok(dialog(h.render(h.PhotoActions, props)));
+});
+
 test("collection rejects duplicate mutations and ignores stale refresh responses", async () => {
   const stale = deferred();
   const mutation = deferred();
