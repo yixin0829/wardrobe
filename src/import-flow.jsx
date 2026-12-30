@@ -4,6 +4,7 @@ import { ModeledCarousel } from "./ModeledCarousel.jsx";
 import { LayeringControls } from "./LayeringControls.jsx";
 import { getModeledImages, normalizeLayering } from "./wardrobe-model.js";
 import { describeJob, getUntouchedReviewBatch } from "./import-review.js";
+import { prepareUploadImages, TOO_LARGE_MESSAGE } from "./upload-images.js";
 import "./import-flow.css";
 
 const API = "/api/import/jobs";
@@ -23,13 +24,6 @@ function describeUpload(upload) {
   if (upload.status === "reading") return { label: "Reading image", detail: "Reading image…" };
   return { label: "Finding clothing", detail: "Finding clothing and matching views… This can take a little while." };
 }
-
-const fileToDataUrl = (file) => new Promise((resolve, reject) => {
-  const reader = new FileReader();
-  reader.onload = () => resolve(reader.result);
-  reader.onerror = () => reject(reader.error || new Error("Could not read that image."));
-  reader.readAsDataURL(file);
-});
 
 async function api(path, options) {
   const response = await fetch(path, {
@@ -318,11 +312,12 @@ export function WardrobeImportFlow({ onGarmentApproved, onModeledApproved, reque
   const uploadBatch = useCallback(async (batch) => {
     const ids = new Set(batch.map((upload) => upload.id));
     const update = (status, error = "") => setUploads((current) => current.map((entry) => ids.has(entry.id) ? { ...entry, status, error } : entry));
+    let sending = false;
     update("reading");
     try {
-      const images = [];
-      for (const upload of batch) images.push({ imageDataUrl: await fileToDataUrl(upload.file), name: upload.file.name });
+      const images = await prepareUploadImages(batch.map((upload) => upload.file));
       update("detecting");
+      sending = true;
       const result = await api(API, { method: "POST", body: JSON.stringify({ images }) });
       const createdJobs = result.jobs || [result];
       if (!createdJobs.length && result.noClothingDetected) {
@@ -331,7 +326,11 @@ export function WardrobeImportFlow({ onGarmentApproved, onModeledApproved, reque
       if (createdJobs.length) replaceJobs([], createdJobs);
       setUploads((current) => current.filter((entry) => !ids.has(entry.id)));
     } catch (requestError) {
-      update("failed", requestError.message);
+      // Browsers report a dropped connection as "Load failed" or "Failed to fetch", with no status.
+      const dropped = sending && requestError.name === "TypeError";
+      update("failed", requestError.status === 413 ? TOO_LARGE_MESSAGE
+        : dropped ? "The connection to Wardrobe dropped before it finished. Check that you’re online, keep this page open, and retry."
+        : requestError.message);
     }
   }, [replaceJobs]);
 
