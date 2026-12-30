@@ -10,9 +10,15 @@ export async function body(req, limit = 25 * 1024 * 1024) {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > limit) throw Object.assign(new Error("Request body too large"), { status: 413 });
-    chunks.push(chunk);
+    if (size <= limit) chunks.push(chunk);
+    else {
+      // Leaving the loop closes the connection, and a browser that is still sending
+      // then reports a network error instead of the 413. Discard a bounded excess.
+      chunks.length = 0;
+      if (size > limit * 4) break;
+    }
   }
+  if (size > limit) throw Object.assign(new Error("Request body too large"), { status: 413 });
   if (!chunks.length) return {};
   let value;
   try { value = JSON.parse(Buffer.concat(chunks).toString("utf8")); }

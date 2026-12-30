@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { createHookHarness, findElement as find } from "./helpers/react-harness.mjs";
 import * as importReview from "../src/import-review.js";
 import * as wardrobeModel from "../src/wardrobe-model.js";
+import { TOO_LARGE_MESSAGE } from "../src/upload-images.js";
 import React from "react";
 import { transformWithEsbuild } from "vite";
 
@@ -22,8 +23,11 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 function harness(fetch, globals = {}) {
   return createHookHarness(code, {
     fetch,
-    modules: { "./import-review.js": importReview, "./wardrobe-model.js": wardrobeModel },
-    globals: { FileReader: class { readAsDataURL() { this.result = "data:image/png;base64,AA=="; this.onload(); } }, window: { addEventListener() {}, removeEventListener() {} }, setTimeout, clearTimeout, ...globals },
+    modules: {
+      "./import-review.js": importReview, "./wardrobe-model.js": wardrobeModel,
+      "./upload-images.js": { TOO_LARGE_MESSAGE, prepareUploadImages: async (files) => files.map(({ name }) => ({ name, imageDataUrl: "data:image/png;base64,AA==" })) },
+    },
+    globals: { window: { addEventListener() {}, removeEventListener() {} }, setTimeout, clearTimeout, ...globals },
   });
 }
 const textOf = (node) => React.isValidElement(node) ? React.Children.toArray(node.props.children).map(textOf).join(" ") : String(node ?? "");
@@ -72,6 +76,20 @@ test("failed uploads stay visible and can retry the same file", async () => {
     assert.equal(calls, 2);
     assert.match(textOf(tray(tree)), /Crop ready for review/);
   } finally { h.close(); }
+});
+
+test("a dropped connection and an oversized batch explain what to do", async () => {
+  for (const [post, expected] of [
+    [() => Promise.reject(new TypeError("Load failed")), /connection to Wardrobe dropped/],
+    [() => Promise.resolve({ ...response(null, "Request body too large"), status: 413 }), /Choose fewer photos/],
+  ]) {
+    const h = await uploadHarness(post);
+    try {
+      const alert = textOf(find(h.render(h.WardrobeImportFlow, {}), (node) => node.props.role === "alert"));
+      assert.match(alert, expected);
+      assert.doesNotMatch(alert, /Load failed/);
+    } finally { h.close(); }
+  }
 });
 
 test("batch uploads analyze photos together and retry the whole group after failure", async () => {

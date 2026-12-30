@@ -3,6 +3,7 @@ import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
 import { describeJob } from "../src/import-review.js";
+import { MAX_UPLOAD_BYTES } from "../src/upload-images.js";
 import { body, json } from "./http-json.mjs";
 import { prepareImportBatch } from "./import-batch.mjs";
 import { buildModeledPrompt, createImportWorker, openAIEdit } from "./import-generation.mjs";
@@ -181,7 +182,7 @@ export function wardrobeImportApi(options = {}) {
           ].filter(Boolean).join(" and ");
           return json(res, 503, { error: `Setup required: add ${missing}, then restart the app.` });
         }
-        const input = await body(req, 100 * 1024 * 1024);
+        const input = await body(req, MAX_UPLOAD_BYTES);
         const regroup = url.pathname.endsWith("/regroup");
         const result = await prepareImportBatch({ input, regroup, dataDirectory, store, setting, apiBaseUrl, analyzeImages: options.analyzeImages });
         return json(res, 202, result);
